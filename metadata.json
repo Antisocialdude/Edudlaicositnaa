@@ -1,0 +1,6 @@
+{
+  "name": "GuruBox for Nuvio",
+  "description": "Build, test, and export a multi-server Nuvio streaming plugin using bingeapi.st, vidsrc.sh, vidnext.pro, vidfast.vc, player.vidmario.net, and anipm.pk with quality selection and stream failover.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
