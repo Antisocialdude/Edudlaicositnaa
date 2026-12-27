@@ -18,6 +18,8 @@
     $env:UPDATE_TUNNEL=1  Force re-download of cloudflared
 #>
 $ErrorActionPreference = 'Stop'
+# NOTE: never use `exit` in this script - when run via `irm ... | iex` it would
+# terminate the user's PowerShell host/window and swallow all output. Use `return`.
 
 $Repo       = if ($env:ADDON_REPO) { $env:ADDON_REPO } else { 'Antisocialdude/Edudlaicositnaa' }
 $Branch     = 'main'
@@ -123,7 +125,7 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     }
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
         Write-Host '[!] Node.js is required. Install it from https://nodejs.org (LTS) and re-run this command.' -ForegroundColor Red
-        exit 1
+        return
     }
 }
 $nodeVer = (& node --version) -replace '^v', ''
@@ -149,15 +151,15 @@ if ($ManagedInstall) {
         Write-Host '[!] If this repo is private, GitHub returns 404 for unauthenticated downloads.' -ForegroundColor Yellow
         Write-Host '[!] Fix: make the repo public (Settings -> General -> Danger Zone), or download the' -ForegroundColor Yellow
         Write-Host '[!] repo ZIP while logged in, unzip it, and double-click start-windows.bat instead.' -ForegroundColor Yellow
-        exit 1
+        return
     }
     if (Test-Path $ExtractDir) { Remove-Item $ExtractDir -Recurse -Force }
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
     $srcDir = Get-ChildItem $ExtractDir -Directory | Select-Object -First 1
-    if (-not $srcDir) { Write-Host '[!] Downloaded archive had no source folder. Aborting.' -ForegroundColor Red; exit 1 }
+    if (-not $srcDir) { Write-Host '[!] Downloaded archive had no source folder. Aborting.' -ForegroundColor Red; return }
     # Copy over everything except volatile stuff (deps, build output, our .env, tunnel binary).
     & robocopy $srcDir.FullName $InstallDir /E /XD node_modules dist .git /XF .env /NFL /NDL /NJH /NJS /R:2 /W:2 | Out-Null
-    if ($LASTEXITCODE -ge 8) { Write-Host "[!] Copying addon files failed (robocopy exit $LASTEXITCODE). Aborting." -ForegroundColor Red; exit 1 }
+    if ($LASTEXITCODE -ge 8) { Write-Host "[!] Copying addon files failed (robocopy exit $LASTEXITCODE). Aborting." -ForegroundColor Red; return }
     Write-Host "[OK] GuruBox sources ready at $InstallDir" -ForegroundColor Green
 } else {
     Stop-OldInstance
@@ -186,7 +188,7 @@ Push-Location $InstallDir
 try {
     Write-Host '[*] Installing dependencies (first run can take a minute)...' -ForegroundColor Cyan
     & npm install --legacy-peer-deps --no-audit --no-fund
-    if ($LASTEXITCODE -ne 0) { Write-Host '[!] npm install failed. See errors above.' -ForegroundColor Red; exit 1 }
+    if ($LASTEXITCODE -ne 0) { Write-Host '[!] npm install failed. See errors above.' -ForegroundColor Red; return }
 
     Write-Host '[*] Building web UI...' -ForegroundColor Cyan
     & npm run build
@@ -221,11 +223,11 @@ Start-Sleep -Seconds 1
 if ($proc.HasExited) {
     Write-Host "[!] Addon exited early (code $($proc.ExitCode)). Last log lines:" -ForegroundColor Red
     Get-Content $ErrLogPath -Tail 20 -ErrorAction SilentlyContinue | Write-Host
-    exit 1
+    return
 }
 
 $healthy = $false
-for ($i = 0; $i -lt 60; $i++) {
+for ($i = 0; $i -lt 90; $i++) {
     Start-Sleep -Milliseconds 500
     if ($proc.HasExited) { break }
     try {
@@ -236,7 +238,7 @@ for ($i = 0; $i -lt 60; $i++) {
 if (-not $healthy) {
     Write-Host "[!] Addon did not become healthy on port $Port. Last log lines:" -ForegroundColor Red
     Get-Content $ErrLogPath -Tail 20 -ErrorAction SilentlyContinue | Write-Host
-    exit 1
+    return
 }
 Write-Host "[OK] Addon healthy on port $Port" -ForegroundColor Green
 
