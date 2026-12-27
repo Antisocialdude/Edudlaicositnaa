@@ -14,6 +14,7 @@ import express from 'express';
 import {
   chacha20Xor,
   extractApiLeads,
+  extractDirectStreamUrl,
   extractViaProvider,
   extractVidFastToken,
   findDecryptorKey,
@@ -25,6 +26,7 @@ import {
 import {
   buildProxiedStreamUrl,
   createHlsProxyHandler,
+  decodePlaylistBytes,
   decodeProxyTarget,
   encodeProxyTarget,
   fetchHlsVariants,
@@ -686,6 +688,180 @@ describe('proxy: master Set-Cookie threads to variant + segments', () => {
     } finally {
       proxyServer.close();
       upstream.close();
+    }
+  });
+});
+
+describe('BingeAPI obfuscated .txt masters', () => {
+  const BINGE_KEY = Buffer.from([
+    93, 98, 209, 200, 117, 153, 117, 214, 237, 28, 19, 135, 180, 216, 114, 36, 196,
+    150, 148, 185, 162, 79, 130, 23, 201, 239, 194, 191, 39, 240, 91, 195,
+  ]);
+  const xor = (buf: Buffer): Buffer =>
+    Buffer.from([...buf].map((b, i) => b ^ BINGE_KEY[i % BINGE_KEY.length]));
+  const MASTER =
+    [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720',
+      'v720/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480',
+      'v480/index.m3u8',
+      '',
+    ].join('\n') + '\n';
+
+  const lonerReferer = 'https://bingeapi.example/embed/movie/tt1';
+
+  function makeUpstream(): http.Server {
+    return http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://upstream.local');
+      const refOk = String(req.headers.referer || '').includes('bingeapi.example');
+      if (url.pathname === '/master.m3u8') {
+        // The .m3u8 form does not exist on this server — only .txt does.
+        res.writeHead(404).end('nope');
+        return;
+      }
+      if (url.pathname === '/master.txt') {
+        if (!refOk) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(xor(Buffer.from(MASTER, 'utf8')));
+        return;
+      }
+      if (url.pathname === '/v720/index.m3u8') {
+        if (!refOk) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end('#EXTM3U\n#EXTINF:4,\nseg.html\n#EXT-X-ENDLIST\n');
+        return;
+      }
+      if (url.pathname === '/v720/seg.html') {
+        if (!refOk) {
+          res.writeHead(403).end();
+          return;
+        }
+        // fMP4 segment disguised as an HTML page.
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('FMP4SEG');
+        return;
+      }
+      if (url.pathname === '/v480/index.m3u8') {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end('#EXTM3U\n#EXTINF:4,\nseg480.ts\n#EXT-X-ENDLIST\n');
+        return;
+      }
+      if (url.pathname === '/v480/seg480.ts') {
+        res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+        res.end('SEG480');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  }
+
+  it('decodePlaylistBytes: plain passes through, XOR decodes, junk rejected', () => {
+    assert.equal(decodePlaylistBytes(Buffer.from(MASTER))?.startsWith('#EXTM3U'), true);
+    assert.equal(decodePlaylistBytes(xor(Buffer.from(MASTER)))?.startsWith('#EXTM3U'), true);
+    assert.equal(decodePlaylistBytes(Buffer.alloc(64, 0)), null);
+  });
+
+  it('findMediaUrlsInHtml: master.txt is a candidate below .m3u8, robots.txt is not', () => {
+    const html =
+      '"https://cdn.example.com/robots.txt" "https://cdn.example.com/hls/master.txt" ' +
+      '"https://cdn.example.com/hls/720/index.m3u8"';
+    const urls = findMediaUrlsInHtml(html, 'https://bingeapi.example/embed/movie/tt1');
+    assert.ok(urls.includes('https://cdn.example.com/hls/master.txt'));
+    assert.ok(!urls.some((u) => u.includes('robots.txt')));
+    assert.ok(urls[0].endsWith('/720/index.m3u8'), `m3u8 should rank first, got ${urls[0]}`);
+  });
+
+  it('fetchHlsVariants: .m3u8 404 -> .txt twin -> XOR decode -> per-quality split', async () => {
+    const upstream = makeUpstream();
+    const port = await listenOn(upstream);
+    try {
+      const variants = await fetchHlsVariants(
+        `http://127.0.0.1:${port}/master.m3u8`,
+        { Referer: lonerReferer }
+      );
+      assert.deepEqual(variants.map((v) => v.label), ['720p', '480p']);
+      assert.match(variants[0].url, /\/v720\/index\.m3u8$/);
+    } finally {
+      upstream.close();
+    }
+  });
+
+  it('proxy: XOR master via .txt twin plays; split variant is single-quality', async () => {
+    const upstream = makeUpstream();
+    const upstreamPort = await listenOn(upstream);
+    const app = express();
+    const handler = createHlsProxyHandler((req) => `http://${req.headers.host}`);
+    app.all('/hls-proxy/:token', handler);
+    app.all('/hls-proxy/:token/*', handler);
+    const proxyServer = http.createServer(app);
+    const proxyPort = await listenOn(proxyServer);
+    const base = `http://127.0.0.1:${proxyPort}`;
+    try {
+      // 1. The (unsplit) master URL through the proxy decodes + rewrites.
+      const masterRes = await fetch(
+        buildProxiedStreamUrl(base, `http://127.0.0.1:${upstreamPort}/master.m3u8`, lonerReferer)
+      );
+      assert.equal(masterRes.status, 200);
+      const masterText = await masterRes.text();
+      assert.ok(masterText.startsWith('#EXTM3U'), 'XOR master must be decoded by the proxy');
+
+      // 2. The split 720p entry points straight at the variant playlist:
+      //    a media playlist with NO further STREAM-INF (no quality menu).
+      const variants = await fetchHlsVariants(
+        `http://127.0.0.1:${upstreamPort}/master.m3u8`,
+        { Referer: lonerReferer }
+      );
+      const entry = variants.find((v) => v.label === '720p');
+      assert.ok(entry, '720p variant expected');
+      const entryRes = await fetch(
+        buildProxiedStreamUrl(base, entry.url, lonerReferer, entry.headers)
+      );
+      assert.equal(entryRes.status, 200);
+      const entryText = await entryRes.text();
+      assert.ok(entryText.startsWith('#EXTM3U'));
+      assert.ok(!entryText.includes('#EXT-X-STREAM-INF'), 'split entry must be single-quality');
+      const segLine = entryText.split('\n').find((l) => l.includes('/hls-proxy/'));
+      assert.ok(segLine, 'variant should contain a proxied segment');
+      const segRes = await fetch(segLine);
+      assert.equal(segRes.status, 200);
+      assert.equal(await segRes.text(), 'FMP4SEG');
+      assert.match(segRes.headers.get('content-type') || '', /application\/octet-stream/);
+    } finally {
+      proxyServer.close();
+      upstream.close();
+    }
+  });
+});
+
+describe('generic follower: distinct-host sub-servers become alternates', () => {
+  it('keeps other-host sources, drops same-host renditions', async () => {
+    const page = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(
+        '<script>' +
+          'var a="https://one.example.com/hls/master.m3u8";' +
+          'var b="https://one.example.com/hls/720/index.m3u8";' +
+          'var c="https://two.example.com/hls/master.txt";' +
+          'var d="https://three.example.com/hls/master.m3u8";' +
+          '</script>'
+      );
+    });
+    const port = await listenOn(page);
+    try {
+      const result = await extractDirectStreamUrl(`http://127.0.0.1:${port}/embed/movie/tt1`);
+      assert.ok(result, 'direct page source expected');
+      assert.equal(result.url, 'https://one.example.com/hls/master.m3u8');
+      const labels = (result.alternates || []).map((a) => a.label).sort();
+      assert.deepEqual(labels, ['three.example.com', 'two.example.com']);
+    } finally {
+      page.close();
     }
   });
 });

@@ -382,11 +382,11 @@ export function unpackPackedJs(html: string): string[] {
 /* ------------------------------------------------------------------ */
 
 const MEDIA_URL_RE =
-  /https?:\/\/[^\s"'<>\\)\\]+?\.(?:m3u8|mpd|mp4)(?:[^\s"'<>\\)\\]*)/gi;
+  /https?:\/\/[^\s"'<>\\)\\]+?\.(?:m3u8|mpd|mp4|txt)(?:[^\s"'<>\\)\\]*)/gi;
 const PROTO_RELATIVE_RE =
-  /\/\/[^\s"'<>\\)\\]+?\.(?:m3u8|mpd|mp4)(?:[^\s"'<>\\)\\]*)/gi;
+  /\/\/[^\s"'<>\\)\\]+?\.(?:m3u8|mpd|mp4|txt)(?:[^\s"'<>\\)\\]*)/gi;
 const QUOTED_RELATIVE_RE =
-  /["'`](\/?[^\s"'`<>\\]+?\.(?:m3u8|mpd|mp4)(?:[^\s"'`<>\\]*)?)["'`]/gi;
+  /["'`](\/?[^\s"'`<>\\]+?\.(?:m3u8|mpd|mp4|txt)(?:[^\s"'`<>\\]*)?)["'`]/gi;
 
 function cleanCandidate(raw: string): string {
   return raw
@@ -397,7 +397,7 @@ function cleanCandidate(raw: string): string {
       // keep a trailing slash only if it is part of a query-less .m3u8/ path
       /\.(m3u8|mpd|mp4)\/$/i.test(s) ? '/' : m.replace(/\//, '')
     )
-    .replace(/\.(m3u8|mpd|mp4)[,;]+$/i, '.$1')
+    .replace(/\.(m3u8|mpd|mp4|txt)[,;]+$/i, '.$1')
     .trim();
 }
 
@@ -407,6 +407,9 @@ function scoreCandidate(url: string): number {
   if (lower.includes('.m3u8')) score += 40;
   else if (lower.includes('.mpd')) score += 10;
   else if (lower.includes('.mp4')) score += 20;
+  // BingeAPI masters travel as master.txt (XOR-obfuscated HLS): a real
+  // playlist candidate, but ranked below any plain .m3u8.
+  else if (lower.includes('.txt')) score += 15;
   if (/master|playlist|index|hls|stream|source/.test(lower)) score += 10;
   // Signed/expiring CDN URLs (Cloudfront-style etc.) are the real sources.
   if (/token|signature|auth|key=|expires|=akamai/i.test(url)) score += 5;
@@ -417,7 +420,10 @@ function isLikelyJunk(url: string): boolean {
   const lower = url.toLowerCase();
   return (
     /sample|trailer|teaser|preview|promo|advert|bumper/.test(lower) ||
-    /\.(?:png|jpe?g|gif|webp|svg|css|js|html?)(?:[?#]|$)/.test(lower)
+    /\.(?:png|jpe?g|gif|webp|svg|css|js|html?)(?:[?#]|$)/.test(lower) ||
+    // .txt counts as a stream only for playlist-shaped names (master.txt,
+    // index.txt, ...); robots.txt/license.txt etc. are not media.
+    (/\.txt(?:[?#]|$)/i.test(lower) && !/master|playlist|index|hls|stream/.test(lower))
   );
 }
 
@@ -425,6 +431,30 @@ function isLikelyJunk(url: string): boolean {
  * Extract candidate direct-media URLs from one HTML document. Pure (no I/O)
  * so it can be unit-tested with fixture pages.
  */
+/**
+ * Alternate sources from a ranked candidate list: same-host entries are
+ * almost always other renditions of the primary master (the server splits
+ * those per-quality itself), so only distinct-host URLs are kept - those
+ * are genuine sub-servers/mirrors exposed by JS players (BingeAPI & co).
+ */
+function distinctHostAlternates(
+  urls: string[],
+  headers: Record<string, string>,
+  primaryUrl: string
+): ExtractedAlternateStream[] {
+  const primaryHost = hostnameOf(primaryUrl);
+  const out: ExtractedAlternateStream[] = [];
+  for (const u of urls) {
+    if (u === primaryUrl) continue;
+    const host = hostnameOf(u);
+    if (!host || host === primaryHost) continue;
+    if (out.some((a) => hostnameOf(a.url) === host)) continue;
+    out.push({ url: u, headers, label: host });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 export function findMediaUrlsInHtml(html: string, baseUrl: string): string[] {
   const corpora: string[] = [
     html,
@@ -1405,7 +1435,13 @@ async function followApiLeads(
   const corpus = [pageText, ...bundles].join('\n');
   const fromScripts = findMediaUrlsInHtml(corpus, pageUrl);
   if (fromScripts.length > 0) {
-    return { url: fromScripts[0], headers: headersFor(pageUrl) };
+    const headers = headersFor(pageUrl);
+    const alternates = distinctHostAlternates(fromScripts, headers, fromScripts[0]);
+    return {
+      url: fromScripts[0],
+      headers,
+      ...(alternates.length ? { alternates } : {}),
+    };
   }
 
   // 2. Follow up to four API-looking endpoints referenced by the page/scripts.
@@ -1415,7 +1451,13 @@ async function followApiLeads(
     if (!fetched) continue;
     const urls = findMediaUrlsInHtml(fetched.text, fetched.finalUrl);
     if (urls.length > 0) {
-      return { url: urls[0], headers: headersFor(fetched.finalUrl) };
+      const headers = headersFor(fetched.finalUrl);
+      const alternates = distinctHostAlternates(urls, headers, urls[0]);
+      return {
+        url: urls[0],
+        headers,
+        ...(alternates.length ? { alternates } : {}),
+      };
     }
   }
   note(notes, `generic: no media url in page/scripts/api leads (${bundles.length} bundles, ${leads.length} leads)`);
@@ -1482,7 +1524,13 @@ async function extractUncached(
 
   const direct = findMediaUrlsInHtml(page.text, page.finalUrl);
   if (direct.length > 0) {
-    return { url: direct[0], headers: headersFor(page.finalUrl) };
+    const headers = headersFor(page.finalUrl);
+    const alternates = distinctHostAlternates(direct, headers, direct[0]);
+    return {
+      url: direct[0],
+      headers,
+      ...(alternates.length ? { alternates } : {}),
+    };
   }
 
   // One level of iframe following: embed page -> inner player page -> source.
@@ -1501,8 +1549,19 @@ async function extractUncached(
       })
     );
 
-    const found = nested.find((x): x is ExtractedDirectStream => Boolean(x));
-    if (found) return found;
+    const foundList = nested.filter((x): x is ExtractedDirectStream => Boolean(x));
+    const found = foundList[0];
+    if (found) {
+      const primaryHost = hostnameOf(found.url);
+      const alternates = foundList
+        .slice(1)
+        .filter((x) => hostnameOf(x.url) && hostnameOf(x.url) !== primaryHost)
+        .map((x) => ({ url: x.url, headers: x.headers, label: hostnameOf(x.url) }));
+      return {
+        ...found,
+        ...(alternates.length ? { alternates } : {}),
+      };
+    }
   }
 
   // Last resort: follow the page's own script bundles / API references

@@ -199,9 +199,73 @@ export function rewritePlaylist(
 function isPlaylistRequest(upstreamUrl: string, contentType: string): boolean {
   if (/mpegurl/i.test(contentType)) return true;
   try {
-    return /\.m3u8($|[?#])/i.test(new URL(upstreamUrl).pathname + new URL(upstreamUrl).search);
+    const u = new URL(upstreamUrl);
+    if (/\.m3u8($|[?#])/i.test(u.pathname + u.search)) return true;
+    // BingeAPI's obfuscated masters are served as master.txt (text/plain):
+    // still a playlist, just wearing a .txt name.
+    return (
+      /\.txt($|[?#])/i.test(u.pathname + u.search) &&
+      /master|playlist|index|hls|stream/i.test(u.pathname)
+    );
   } catch {
     return /\.m3u8($|[?#])/i.test(upstreamUrl);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* BingeAPI obfuscated masters (XOR .txt playlists)                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * BingeAPI's player rewrites `master.m3u8` to `master.txt` and XORs the
+ * response with this fixed 32-byte key (baked into its public player
+ * bundle). Serve that ciphertext to a native player and it fails with a
+ * 404/parse error; our old variant splitter simply saw "not a playlist"
+ * and fell back to emitting the single encrypted master labelled with the
+ * configured quality — i.e. all qualities still inside one entry. Decoding
+ * it here is what makes the per-quality split (and playback) work.
+ */
+const BINGEAPI_XOR_KEY = Buffer.from([
+  93, 98, 209, 200, 117, 153, 117, 214, 237, 28, 19, 135, 180, 216, 114, 36, 196, 150,
+  148, 185, 162, 79, 130, 23, 201, 239, 194, 191, 39, 240, 91, 195,
+]);
+
+function xorBingeApiBytes(data: Buffer): Buffer {
+  const out = Buffer.alloc(data.length);
+  for (let i = 0; i < data.length; i++) {
+    out[i] = data[i] ^ BINGEAPI_XOR_KEY[i % BINGEAPI_XOR_KEY.length];
+  }
+  return out;
+}
+
+/**
+ * Decode playlist bytes: returned as-is when plain HLS, XOR-decoded when
+ * that yields HLS, otherwise null. Pure function for testing.
+ */
+export function decodePlaylistBytes(data: Buffer): string | null {
+  if (data.length < 7) return null;
+  const plain = data.toString('utf8');
+  if (plain.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) return plain;
+  const decoded = xorBingeApiBytes(data).toString('utf8');
+  return decoded.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U') ? decoded : null;
+}
+
+/** `master.m3u8` <-> `master.txt` twin of a playlist URL, when it has one. */
+export function swapPlaylistExtension(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (/\.m3u8$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\.m3u8$/i, '.txt');
+    } else if (/\.txt$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\.txt$/i, '.m3u8');
+    } else if (/\.m3u$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\.m3u$/i, '.txt');
+    } else {
+      return null;
+    }
+    return u.toString();
+  } catch {
+    return null;
   }
 }
 
@@ -233,6 +297,10 @@ function upstreamHeadersFor(
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
     Accept: '*/*',
+    // Identity encoding is required for BingeAPI's XOR-obfuscated masters:
+    // the cipher was applied to the stored bytes, so a gzipped transfer
+    // would decode to garbage. Segment hosts do not gzip media anyway.
+    'Accept-Encoding': 'identity',
   };
   if (target.r) {
     headers.Referer = target.r;
@@ -461,27 +529,40 @@ export async function fetchHlsVariants(
   headers: Record<string, string>,
   genTokenUrl?: string
 ): Promise<HlsVariant[]> {
+  const candidates = [sourceUrl];
+  const swapped = swapPlaylistExtension(sourceUrl);
+  if (swapped && swapped !== sourceUrl) candidates.push(swapped);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
-    const fetchUrl = await applyGenToken(sourceUrl, genTokenUrl);
-    const res = await fetch(fetchUrl, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA, Accept: '*/*', ...headers },
-    });
-    if (!res.ok) return [];
-    const text = (await res.text()).slice(0, 1_000_000);
-    if (!text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) return [];
-    const mergedHeaders = headersWithCookies(headers, getSetCookies(res.headers));
-    return parseHlsVariants(text, res.url || fetchUrl, mergedHeaders);
-  } catch {
+    for (const candidate of candidates) {
+      try {
+        const fetchUrl = await applyGenToken(candidate, genTokenUrl);
+        const res = await fetch(fetchUrl, {
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: '*/*',
+            ...headers,
+            'Accept-Encoding': 'identity',
+          },
+        });
+        if (!res.ok) continue;
+        const buf = Buffer.from(await res.arrayBuffer()).subarray(0, 1_000_000);
+        const text = decodePlaylistBytes(Buffer.from(buf));
+        if (!text) continue;
+        const mergedHeaders = headersWithCookies(headers, getSetCookies(res.headers));
+        return parseHlsVariants(text, res.url || fetchUrl, mergedHeaders);
+      } catch {
+        continue;
+      }
+    }
     return [];
   } finally {
     clearTimeout(timer);
   }
 }
-
 /* ---- Upstream failure logging (throttled) ------------------------------ */
 
 const upstreamFailureLog = new Map<string, number>();
@@ -578,6 +659,25 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
       return;
     }
     clearTimeout(headerTimer);
+    if (!upstream.ok) {
+      // BingeAPI serves some masters only as .txt while its player (and our
+      // extractor, which captured the .m3u8 form) asks for .m3u8 — and the
+      // reverse happens too. Retry the twin form before giving up.
+      const swappedUrl = swapPlaylistExtension(upstreamUrl);
+      if (swappedUrl) {
+        try {
+          const retry = await fetch(swappedUrl, {
+            method: isHead ? 'HEAD' : 'GET',
+            redirect: 'follow',
+            signal: controller.signal,
+            headers: upstreamHeadersFor(target, req),
+          });
+          if (retry.ok) upstream = retry;
+        } catch {
+          // keep the original error response below
+        }
+      }
+    }
     if (!upstream.ok) logUpstreamFailure(upstream.url || upstreamUrl, upstream.status);
 
     res.status(upstream.status);
@@ -606,6 +706,14 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
         .toString('utf8', 0, Math.min(firstBuf.length, 1024))
         .replace(/^\uFEFF/, '')
         .trimStart();
+      const peekText = decodePlaylistBytes(firstBuf);
+      const isPlaylistContent =
+        startText.startsWith('#EXTM3U') ||
+        Boolean(
+          peekText &&
+            peekText.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U') &&
+            peekText.includes('#EXT-X-')
+        );
 
       const sendHeaders = (stripJpeg: boolean) => {
         for (const name of FORWARDED_RESPONSE_HEADERS) {
@@ -614,11 +722,16 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
           if (value) res.setHeader(name, value);
         }
         if (stripJpeg) res.setHeader('Content-Type', 'video/mp2t');
+        // Some CDNs disguise fMP4 segments as .html with a text/html label;
+        // native players should sniff the bytes, not be told it's a web page.
+        if (!stripJpeg && /text\/html/i.test(contentType)) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+        }
         if (metaSaysPlaylist) res.setHeader('Cache-Control', 'no-store');
       };
 
       // --- Playlist: buffer (playlists are small), rewrite, send. ---
-      if (startText.startsWith('#EXTM3U')) {
+      if (isPlaylistContent) {
         const chunks: Buffer[] = [firstBuf];
         let done = first.done;
         while (!done) {
@@ -626,7 +739,9 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
           if (next.value) chunks.push(Buffer.from(next.value));
           done = next.done;
         }
-        const text = Buffer.concat(chunks).toString('utf8');
+        const text =
+          decodePlaylistBytes(Buffer.concat(chunks)) ||
+          Buffer.concat(chunks).toString('utf8');
         const childHeaders = headersWithCookies(
           target.h,
           getSetCookies(upstream.headers)

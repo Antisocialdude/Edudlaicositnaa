@@ -119,11 +119,15 @@ Playback modes (`cfg.playbackMode`, encoded in the manifest URL):
 
 Resolved HLS masters are split into **separate per-quality entries**
 (1080p, 720p, 480p, ...) and providers with internal sub-servers (VidFast's
-server list, VidSrc mirrors) list each sub-server as its own entry — pick
+server list, VidSrc mirrors, distinct-host sources exposed by JS players)
+list each sub-server as its own entry — pick
 whichever plays. The proxy also carries session cookies from master
 playlists to their children (some CDNs 404 without them) and logs upstream
 failures as `[hls-proxy] upstream <status> for <host/path>` in the server
-log.
+log. BingeAPI's XOR-obfuscated `master.txt` masters are decoded (with
+`.txt` <-> `.m3u8` retries and identity transfer encoding) before
+splitting, so its qualities appear as separate single-quality entries
+instead of one encrypted master.
 
 ## In-app extraction status (please read)
 

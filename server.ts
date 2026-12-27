@@ -298,6 +298,9 @@ async function resolveInAppStreams(
     try {
       const u = new URL(url);
       if (/\.m3u8$/i.test(u.pathname)) return true;
+      if (/\.txt$/i.test(u.pathname) && /master|playlist|index|hls|stream/i.test(u.pathname)) {
+        return true;
+      }
       if (/\.(mp4|mkv|webm|mpd)$/i.test(u.pathname)) return false;
       const last = u.pathname.split('/').pop() || '';
       return !last.includes('.') || /master|playlist|hls/i.test(u.pathname);
