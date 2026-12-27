@@ -52,9 +52,15 @@ export interface ExtractContext {
   audio?: 'sub' | 'dub';
   /** Test/self-host override for the VidSrc data-API base URL. */
   apiBaseOverride?: string;
+  /**
+   * Optional sink for human-readable extraction failure notes (which step
+   * failed and why). Used by the server to log why a provider fell back to
+   * the browser and to surface it in preview metadata. Capped internally.
+   */
+  notes?: string[];
 }
 
-const BROWSER_UA =
+export const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 const MAX_PAGE_CHARS = 2_000_000;
@@ -69,10 +75,33 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 
+const MAX_NOTES = 12;
+
+/** Append a diagnostic note (bounded) describing an extraction failure step. */
+function note(notes: string[] | undefined, message: string): void {
+  if (!notes || notes.length >= MAX_NOTES) return;
+  notes.push(message);
+}
+
+function shortUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.hostname}${u.pathname}`;
+  } catch {
+    return url.slice(0, 80);
+  }
+}
+
+function errText(err: unknown): string {
+  if (err instanceof Error) return err.name === 'AbortError' ? 'timeout/aborted' : err.message.slice(0, 120);
+  return String(err).slice(0, 120);
+}
+
 async function fetchPageText(
   url: string,
   referer: string | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  notes?: string[]
 ): Promise<{ text: string; finalUrl: string } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -87,10 +116,14 @@ async function fetchPageText(
         ...(referer ? { Referer: referer } : {}),
       },
     });
-    if (!res.ok && res.status !== 206) return null;
+    if (!res.ok && res.status !== 206) {
+      note(notes, `GET ${shortUrl(url)} -> HTTP ${res.status}`);
+      return null;
+    }
     const text = await res.text();
     return { text: text.slice(0, MAX_PAGE_CHARS), finalUrl: res.url || url };
-  } catch {
+  } catch (err) {
+    note(notes, `GET ${shortUrl(url)} -> ${errText(err)}`);
     return null;
   } finally {
     clearTimeout(timer);
@@ -101,7 +134,8 @@ async function fetchTextUpTo(
   url: string,
   headers: Record<string, string>,
   timeoutMs: number,
-  maxChars = MAX_PAGE_CHARS
+  maxChars = MAX_PAGE_CHARS,
+  notes?: string[]
 ): Promise<{ text: string; finalUrl: string } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -109,12 +143,16 @@ async function fetchTextUpTo(
     const res = await fetch(url, {
       redirect: 'follow',
       signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA, ...headers },
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', ...headers },
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      note(notes, `GET ${shortUrl(url)} -> HTTP ${res.status}`);
+      return null;
+    }
     const text = await res.text();
     return { text: text.slice(0, maxChars), finalUrl: res.url || url };
-  } catch {
+  } catch (err) {
+    note(notes, `GET ${shortUrl(url)} -> ${errText(err)}`);
     return null;
   } finally {
     clearTimeout(timer);
@@ -125,21 +163,32 @@ async function fetchJsonUpTo<T = Record<string, unknown>>(
   url: string,
   headers: Record<string, string>,
   timeoutMs = 7000,
-  init: { method?: string; body?: string } = {}
+  init: { method?: string; body?: string } = {},
+  notes?: string[]
 ): Promise<T | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const method = init.method || 'GET';
   try {
     const res = await fetch(url, {
-      method: init.method || 'GET',
+      method,
       body: init.body,
       redirect: 'follow',
       signal: controller.signal,
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json', ...headers },
+      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', Accept: 'application/json', ...headers },
     });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
-  } catch {
+    if (!res.ok) {
+      note(notes, `${method} ${shortUrl(url)} -> HTTP ${res.status}`);
+      return null;
+    }
+    try {
+      return (await res.json()) as T;
+    } catch {
+      note(notes, `${method} ${shortUrl(url)} -> non-JSON response (possible bot wall)`);
+      return null;
+    }
+  } catch (err) {
+    note(notes, `${method} ${shortUrl(url)} -> ${errText(err)}`);
     return null;
   } finally {
     clearTimeout(timer);
@@ -655,7 +704,7 @@ function pickSubtitles(
 
 /* ---- AniPM (Settlar session flow; plain public JSON APIs) ---- */
 
-async function anilistTitleById(anilistId: string): Promise<string> {
+async function anilistTitleById(anilistId: string, notes?: string[]): Promise<string> {
   const data = await fetchJsonUpTo<{ data?: { Media?: { title?: { english?: string; romaji?: string } } } }>(
     'https://graphql.anilist.co',
     { 'Content-Type': 'application/json' },
@@ -666,7 +715,8 @@ async function anilistTitleById(anilistId: string): Promise<string> {
         query: 'query($id:Int){Media(id:$id,type:ANIME){title{english romaji}}}',
         variables: { id: Number(anilistId) },
       }),
-    }
+    },
+    notes
   );
   const title = data?.data?.Media?.title;
   return title?.english || title?.romaji || '';
@@ -696,46 +746,95 @@ async function extractAniPmSettlar(
   const episode = Math.max(1, Number(ctx.episode) || 1);
   const lang = ctx.audio === 'dub' ? 'dub' : 'sub';
   const headers = { Referer: `${domain}/`, Accept: 'application/json' };
+  const notes = ctx.notes;
 
-  const title = ctx.title?.trim() || (ctx.anilistId ? await anilistTitleById(ctx.anilistId) : '');
-  if (!title) return null;
+  // Title resolution: caller-provided → AniPM partner API (same domain, no
+  // third-party dependency) → AniList GraphQL.
+  let title = ctx.title?.trim() || '';
+  if (!title && ctx.anilistId) {
+    const partner = await fetchJsonUpTo<{ data?: { title?: unknown } }>(
+      `${domain}/api/partner/v1/series/${encodeURIComponent(ctx.anilistId)}`,
+      headers,
+      7000,
+      {},
+      notes
+    );
+    if (typeof partner?.data?.title === 'string') title = partner.data.title;
+  }
+  if (!title && ctx.anilistId) {
+    title = await anilistTitleById(ctx.anilistId, notes);
+  }
+  if (!title) {
+    note(notes, 'anipm: could not resolve a title to search (no ctx.title, partner API and AniList failed)');
+    return null;
+  }
 
   const search = await fetchJsonUpTo<{ items?: Array<Record<string, unknown>> }>(
     `${domain}/api/anime/search?q=${encodeURIComponent(title)}`,
-    headers
+    headers,
+    7000,
+    {},
+    notes
   );
   const item = pickAniPmItem(search?.items || [], ctx);
-  if (!item) return null;
+  if (!item) {
+    note(notes, `anipm: search for "${title}" returned no usable items`);
+    return null;
+  }
 
   const source = typeof item.source === 'string' && item.source ? item.source : 'settlar';
   const route =
     (typeof item.routeId === 'string' && item.routeId) ||
     (item.slug && item.id ? `${item.slug}-${item.id}` : '');
-  if (!route) return null;
+  if (!route) {
+    note(notes, 'anipm: search item has no routeId/slug');
+    return null;
+  }
   const seriesPath = source === 'settlar' ? 'series' : 'ani';
 
   const series = await fetchJsonUpTo<Record<string, unknown>>(
     `${domain}/api/anime/${seriesPath}/${encodeURIComponent(route)}?routes=e4`,
-    headers
+    headers,
+    7000,
+    {},
+    notes
   );
-  if (!series) return null;
+  if (!series) {
+    note(notes, `anipm: series fetch failed for route "${route}"`);
+    return null;
+  }
   const sid = String(series.sid ?? series.id ?? route);
 
   const boot = await fetchJsonUpTo<Record<string, unknown>>(
     `${domain}/api/anime/playback-bootstrap/${encodeURIComponent(source)}/${encodeURIComponent(sid)}?ep=${episode}&lang=${lang}`,
-    headers
+    headers,
+    7000,
+    {},
+    notes
   );
   const selection = boot?.settlarSelection;
-  if (typeof selection !== 'string' || !selection) return null;
+  if (typeof selection !== 'string' || !selection) {
+    note(notes, `anipm: playback-bootstrap returned no settlarSelection (source=${source} sid=${sid} ep=${episode} lang=${lang})`);
+    return null;
+  }
 
   const sess = await fetchJsonUpTo<Record<string, unknown>>(
     `${domain}/api/anime/settlar/session?selection=${encodeURIComponent(selection)}&provider=anipm&ep=${episode}&channel=${lang}&telemetry=0`,
-    headers
+    headers,
+    7000,
+    {},
+    notes
   );
   const settlarEmbedUrl = sess?.embedUrl;
-  if (!isHttps(settlarEmbedUrl)) return null;
+  if (!isHttps(settlarEmbedUrl)) {
+    note(notes, 'anipm: settlar/session returned no embedUrl');
+    return null;
+  }
   const tokenMatch = /[?&]t=([^&#]+)/.exec(settlarEmbedUrl);
-  if (!tokenMatch) return null;
+  if (!tokenMatch) {
+    note(notes, 'anipm: settlar embedUrl has no t= token');
+    return null;
+  }
   const settlarHost = originOf(settlarEmbedUrl) || 'https://embed.settlar.io';
 
   const session = await fetchJsonUpTo<Record<string, unknown>>(
@@ -747,10 +846,16 @@ async function extractAniPmSettlar(
       'Sec-Fetch-Site': 'same-origin',
       'Sec-Fetch-Mode': 'cors',
       'Sec-Fetch-Dest': 'empty',
-    }
+    },
+    7000,
+    {},
+    notes
   );
   const sourceUrl = session?.source;
-  if (!isHttps(sourceUrl)) return null;
+  if (!isHttps(sourceUrl)) {
+    note(notes, 'settlar: embed/session returned no https source');
+    return null;
+  }
 
   return {
     url: sourceUrl,
@@ -796,7 +901,7 @@ function vidFastWorkerBase(): string {
   );
 }
 
-async function getVidFastRouteConfig(): Promise<VidFastRouteConfig | null> {
+async function getVidFastRouteConfig(notes?: string[]): Promise<VidFastRouteConfig | null> {
   if (vidFastRouteCache && vidFastRouteCache.expiresAt > Date.now()) {
     return vidFastRouteCache.cfg;
   }
@@ -804,7 +909,9 @@ async function getVidFastRouteConfig(): Promise<VidFastRouteConfig | null> {
   const json = await fetchJsonUpTo<{ data?: Record<string, unknown>; headers?: Record<string, string> }>(
     `${worker}/route-config`,
     { Accept: 'application/json' },
-    8000
+    8000,
+    {},
+    notes
   );
   const data = json?.data;
   if (
@@ -827,28 +934,41 @@ async function getVidFastRouteConfig(): Promise<VidFastRouteConfig | null> {
 
 async function extractVidFast(
   embedUrl: string,
-  _ctx: ExtractContext
+  ctx: ExtractContext
 ): Promise<ExtractedDirectStream | null> {
-  void _ctx;
+  const notes = ctx.notes;
   const site = originOf(embedUrl) || 'https://vidfast.vc';
   const worker = vidFastWorkerBase();
 
-  const page = await fetchPageText(embedUrl, `${site}/`, 8000);
-  if (!page) return null;
+  const page = await fetchPageText(embedUrl, `${site}/`, 8000, notes);
+  if (!page) {
+    note(notes, 'vidfast: embed page fetch failed');
+    return null;
+  }
   const siteData = extractVidFastToken(page.text);
-  if (!siteData) return null;
+  if (!siteData) {
+    note(notes, 'vidfast: no "en" token found in embed page (page shape may have changed)');
+    return null;
+  }
 
-  const cfg = await getVidFastRouteConfig();
-  if (!cfg) return null;
+  const cfg = await getVidFastRouteConfig(notes);
+  if (!cfg) {
+    note(notes, `vidfast: worker route-config failed (worker=${shortUrl(worker)})`);
+    return null;
+  }
 
   const generated = await fetchJsonUpTo<{ payload?: unknown }>(
     `${worker}/generate`,
     { 'Content-Type': 'application/json' },
     8000,
-    { method: 'POST', body: JSON.stringify({ siteData }) }
+    { method: 'POST', body: JSON.stringify({ siteData }) },
+    notes
   );
   const payload = generated?.payload;
-  if (typeof payload !== 'string' || !payload) return null;
+  if (typeof payload !== 'string' || !payload) {
+    note(notes, 'vidfast: worker /generate returned no payload');
+    return null;
+  }
 
   const postEncrypted = async (url: string): Promise<string | null> => {
     const controller = new AbortController();
@@ -860,9 +980,13 @@ async function extractVidFast(
         signal: controller.signal,
         headers: { ...cfg.headers, 'Content-Type': 'application/json' },
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        note(notes, `POST ${shortUrl(url)} -> HTTP ${res.status}`);
+        return null;
+      }
       return await res.text();
-    } catch {
+    } catch (err) {
+      note(notes, `POST ${shortUrl(url)} -> ${errText(err)}`);
       return null;
     } finally {
       clearTimeout(timer);
@@ -874,16 +998,23 @@ async function extractVidFast(
       `${worker}/decrypt`,
       { 'Content-Type': 'application/json' },
       8000,
-      { method: 'POST', body: JSON.stringify({ response: responseText }) }
+      { method: 'POST', body: JSON.stringify({ response: responseText }) },
+      notes
     );
 
   const encServers = await postEncrypted(
     `${site}/${cfg.static_path}/${cfg.server_path}/${encodeURIComponent(payload)}`
   );
-  if (!encServers) return null;
+  if (!encServers) {
+    note(notes, 'vidfast: encrypted server-list request failed');
+    return null;
+  }
   const decServers = await decrypt<{ data?: Array<{ name?: unknown; data?: unknown }> }>(encServers);
   const servers = Array.isArray(decServers?.data) ? decServers.data : [];
-  if (servers.length === 0) return null;
+  if (servers.length === 0) {
+    note(notes, 'vidfast: decrypted server list is empty');
+    return null;
+  }
 
   for (const server of servers.slice(0, 4)) {
     const serverId = server?.data;
@@ -894,7 +1025,10 @@ async function extractVidFast(
     if (!encStream) continue;
     const decStream = await decrypt<{ data?: { url?: unknown; tracks?: unknown } }>(encStream);
     const streamUrl = decStream?.data?.url;
-    if (!isHttps(streamUrl)) continue;
+    if (!isHttps(streamUrl)) {
+      note(notes, `vidfast: stream decrypt for server ${serverId} returned no https url`);
+      continue;
+    }
     return {
       url: streamUrl,
       headers: { Referer: `${site}/`, 'User-Agent': BROWSER_UA },
@@ -932,7 +1066,9 @@ async function resolveVidSrcTmdbId(
     const info = await fetchJsonUpTo<Record<string, unknown>>(
       `https://${host}/info/${kind}/${encodeURIComponent(imdbId)}.json`,
       { Accept: 'application/json' },
-      6000
+      6000,
+      {},
+      ctx.notes
     );
     const tmdbId = info?.tmdb_id;
     if (tmdbId !== undefined && tmdbId !== null && /^\d+$/.test(String(tmdbId))) {
@@ -946,8 +1082,12 @@ async function extractVidSrcDataApi(
   embedUrl: string,
   ctx: ExtractContext
 ): Promise<ExtractedDirectStream | null> {
+  const notes = ctx.notes;
   const resolved = await resolveVidSrcTmdbId(embedUrl, ctx);
-  if (!resolved) return null;
+  if (!resolved) {
+    note(notes, 'vidsrc: could not resolve a TMDB id (no ctx.tmdbId, numeric path id, or /info probe result)');
+    return null;
+  }
   const { tmdbId, kind } = resolved;
 
   const embedHost = hostnameOf(embedUrl);
@@ -976,9 +1116,16 @@ async function extractVidSrcDataApi(
     const payload = await fetchJsonUpTo<Record<string, any>>(
       `${base}/api.php?${params.toString()}`,
       headers,
-      8000
+      8000,
+      {},
+      notes
     );
-    if (!payload || String(payload.status_code) !== '200' || !payload.data) continue;
+    if (!payload || String(payload.status_code) !== '200' || !payload.data) {
+      if (payload) {
+        note(notes, `vidsrc: ${shortUrl(base)}/api.php status_code=${String(payload.status_code)}`);
+      }
+      continue;
+    }
     const data = payload.data as Record<string, any>;
 
     let urls: string[] = [];
@@ -996,7 +1143,8 @@ async function extractVidSrcDataApi(
           .map((v) => v.trim())
           .filter(Boolean)
           .filter(isHttps);
-      } catch {
+      } catch (err) {
+        note(notes, `vidsrc: stream_urls decryption failed (${errText(err)})`);
         continue;
       }
     }
@@ -1004,7 +1152,10 @@ async function extractVidSrcDataApi(
       .map((u) => ({ u, rank: rankVidSrcUrl(u) }))
       .filter((x) => x.rank > 0)
       .sort((a, b) => b.rank - a.rank);
-    if (ranked.length === 0) continue;
+    if (ranked.length === 0) {
+      note(notes, `vidsrc: ${shortUrl(base)}/api.php returned no m3u8/mp4/plp urls (${urls.length} raw)`);
+      continue;
+    }
 
     const embedOrigin = originOf(embedUrl);
     return {
@@ -1046,7 +1197,8 @@ export async function extractViaProvider(
     ) {
       return await extractVidSrcDataApi(embedUrl, ctx);
     }
-  } catch {
+  } catch (err) {
+    note(ctx.notes, `provider chain threw: ${errText(err)}`);
     return null;
   }
   return null;
@@ -1094,7 +1246,8 @@ export function extractApiLeads(corpus: string, baseUrl: string): string[] {
 
 async function followApiLeads(
   pageText: string,
-  pageUrl: string
+  pageUrl: string,
+  notes?: string[]
 ): Promise<ExtractedDirectStream | null> {
   const headersFor = (u: string): Record<string, string> => ({
     Referer: u,
@@ -1104,7 +1257,7 @@ async function followApiLeads(
   // 1. Fetch same-page script bundles and search them (media URL or API lead).
   const bundles: string[] = [];
   for (const src of findScriptSrcs(pageText, pageUrl)) {
-    const fetched = await fetchTextUpTo(src, headersFor(pageUrl), 6000, 1_000_000);
+    const fetched = await fetchTextUpTo(src, headersFor(pageUrl), 6000, 1_000_000, notes);
     if (fetched) bundles.push(fetched.text);
   }
   const corpus = [pageText, ...bundles].join('\n');
@@ -1114,14 +1267,16 @@ async function followApiLeads(
   }
 
   // 2. Follow up to four API-looking endpoints referenced by the page/scripts.
-  for (const lead of extractApiLeads(corpus, pageUrl)) {
-    const fetched = await fetchTextUpTo(lead, headersFor(pageUrl), 6000, 1_000_000);
+  const leads = extractApiLeads(corpus, pageUrl);
+  for (const lead of leads) {
+    const fetched = await fetchTextUpTo(lead, headersFor(pageUrl), 6000, 1_000_000, notes);
     if (!fetched) continue;
     const urls = findMediaUrlsInHtml(fetched.text, fetched.finalUrl);
     if (urls.length > 0) {
       return { url: urls[0], headers: headersFor(fetched.finalUrl) };
     }
   }
+  note(notes, `generic: no media url in page/scripts/api leads (${bundles.length} bundles, ${leads.length} leads)`);
   return null;
 }
 
@@ -1164,8 +1319,11 @@ async function extractUncached(
   const viaProvider = await extractViaProvider(embedUrl, ctx);
   if (viaProvider) return viaProvider;
 
-  const page = await fetchPageText(embedUrl, undefined, 6000);
-  if (!page) return null;
+  const page = await fetchPageText(embedUrl, undefined, 6000, ctx.notes);
+  if (!page) {
+    note(ctx.notes, 'generic: embed page fetch failed');
+    return null;
+  }
 
   const origin = (() => {
     try {
@@ -1190,7 +1348,7 @@ async function extractUncached(
   if (iframes.length > 0) {
     const nested = await Promise.all(
       iframes.map(async (iframeUrl) => {
-        const nestedPage = await fetchPageText(iframeUrl, page.finalUrl, 5000);
+        const nestedPage = await fetchPageText(iframeUrl, page.finalUrl, 5000, ctx.notes);
         if (!nestedPage) return null;
         const urls = findMediaUrlsInHtml(nestedPage.text, nestedPage.finalUrl);
         if (urls.length === 0) return null;
@@ -1207,5 +1365,5 @@ async function extractUncached(
 
   // Last resort: follow the page's own script bundles / API references
   // (BingeAPI, VidNext, VidMario-style JS players).
-  return followApiLeads(page.text, page.finalUrl);
+  return followApiLeads(page.text, page.finalUrl, ctx.notes);
 }

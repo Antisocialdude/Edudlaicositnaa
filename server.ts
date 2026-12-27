@@ -20,6 +20,7 @@ import {
   encodeAddonConfig,
 } from './src/shared/addonConfig.ts';
 import {
+  BROWSER_UA,
   extractDirectStreamUrl,
   type ExtractContext,
 } from './src/server/extractDirectStream.ts';
@@ -118,7 +119,9 @@ async function fetchAniPmSeries(anilistId: string): Promise<{
       {
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'Mozilla/5.0 (compatible; GuruBoxAddon/1.0)',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Referer: 'https://anipm.pk/',
+          'User-Agent': BROWSER_UA,
         },
       },
       7000
@@ -246,7 +249,8 @@ async function resolveInAppStreamUrl(
   cfg: AddonConfig,
   baseUrl: string,
   embedUrl: string,
-  ctx: ExtractContext = {}
+  ctx: ExtractContext = {},
+  notesOut?: string[]
 ): Promise<{
   url: string;
   upstreamUrl: string;
@@ -289,8 +293,9 @@ async function resolveInAppStreamUrl(
       };
     }
   }
+  const notes = notesOut ?? ctx.notes ?? [];
   try {
-    const extracted = await extractDirectStreamUrl(embedUrl, ctx);
+    const extracted = await extractDirectStreamUrl(embedUrl, { ...ctx, notes });
     if (extracted) {
       return {
         url: buildProxiedStreamUrl(
@@ -304,8 +309,20 @@ async function resolveInAppStreamUrl(
         subtitles: wrapSubtitles(extracted),
       };
     }
-  } catch {
+  } catch (err) {
     // extraction is best-effort; fall through to the browser fallback
+    notes.push(
+      `extraction threw: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (notes.length > 0) {
+    let host = embedUrl;
+    try {
+      host = new URL(embedUrl).hostname;
+    } catch {
+      // keep raw embedUrl
+    }
+    console.warn(`[guru-extract] ${host} fell back to browser:`, notes.join(' ;; '));
   }
   return null;
 }
@@ -342,6 +359,8 @@ interface AddonStreamItem {
     upstreamUrl?: string;
     /** Proxied in-app URL handed to Nuvio/Stremio (in-app streams only). */
     proxiedUrl?: string;
+    /** Why in-app extraction failed (browser-fallback streams, preview/diagnostics). */
+    extractNotes?: string[];
   };
 }
 
@@ -571,15 +590,22 @@ async function resolveAddonStreams(
 
       const animeItems = await Promise.all(
         animeCandidates.map(async (cand, idx) => {
-          const inApp = await resolveInAppStreamUrl(cfg, baseUrl, cand.embedUrl, {
-            serverId: 'anime_anipm',
-            kind: 'anime',
-            anilistId,
-            malId,
-            episode,
-            audio: cand.track,
-            title: title || undefined,
-          });
+          const extractNotes: string[] = [];
+          const inApp = await resolveInAppStreamUrl(
+            cfg,
+            baseUrl,
+            cand.embedUrl,
+            {
+              serverId: 'anime_anipm',
+              kind: 'anime',
+              anilistId,
+              malId,
+              episode,
+              audio: cand.track,
+              title: title || undefined,
+            },
+            extractNotes
+          );
           const srcLabel = cand.src === 'ani' ? 'AniList' : 'MAL';
           const qualityLabel =
             cfg.defaultQuality === 'Auto' ? aniServer.maxQuality : cfg.defaultQuality;
@@ -622,6 +648,7 @@ async function resolveAddonStreams(
               ...(inApp
                 ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url }
                 : {}),
+              ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 8) } : {}),
             };
           }
 
@@ -687,15 +714,22 @@ async function resolveAddonStreams(
     const vodItems = await Promise.all(
       vodCandidates.map(async (cand) => {
         const { srv } = cand;
-        const inApp = await resolveInAppStreamUrl(cfg, baseUrl, cand.embedUrl, {
-          serverId: srv.id,
-          kind,
-          tmdbId: tmdbId || undefined,
-          imdbId: imdbId || undefined,
-          season,
-          episode,
-          title: title || undefined,
-        });
+        const extractNotes: string[] = [];
+        const inApp = await resolveInAppStreamUrl(
+          cfg,
+          baseUrl,
+          cand.embedUrl,
+          {
+            serverId: srv.id,
+            kind,
+            tmdbId: tmdbId || undefined,
+            imdbId: imdbId || undefined,
+            season,
+            episode,
+            title: title || undefined,
+          },
+          extractNotes
+        );
         const qualityLabel =
           cfg.defaultQuality === 'Auto' ? srv.maxQuality : cfg.defaultQuality;
         const qualityChoicesLine =
@@ -737,6 +771,7 @@ async function resolveAddonStreams(
             usedIdValue: cand.usedIdValue,
             playback: inApp ? 'in-app' : 'browser',
             ...(inApp ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url } : {}),
+            ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 8) } : {}),
           };
         }
 
