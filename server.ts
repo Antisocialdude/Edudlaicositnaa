@@ -966,6 +966,19 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Standalone Hermes plugin file (nuvio-plugin.js at the repo root), so a
+  // running install can hand it out at <host>/nuvio-plugin.js for pasting
+  // into Nuvio's plugin editor. Registered before the SPA fallback below.
+  app.get('/nuvio-plugin.js', (_req, res) => {
+    const pluginPath = path.resolve(__dirname, 'nuvio-plugin.js');
+    if (!fs.existsSync(pluginPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.sendFile(pluginPath);
+  });
+
   // =========================================================================
   // IN-APP HLS PROXY — stream.url values handed to Nuvio/Stremio point here.
   // Tokens minted by resolveInAppStreamUrl encode the upstream direct

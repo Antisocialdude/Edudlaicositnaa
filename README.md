@@ -218,3 +218,37 @@ npm test   # extraction helpers, token signing, playlist rewriting,
 - `src/shared/addonConfig.ts` — stateless config encoding (`/<config>/manifest.json`), manifest builder
 - `src/shared/nuvioConfig.ts` — provider definitions and embed URL builders
 - `src/components/` — configurator UI, stream preview, `/watch` failover player
+
+
+## Nuvio JS plugin (Hermes)
+
+`nuvio-plugin.js` (repo root) is the standalone plugin form of the same
+rules: entry point `getStreams(tmdbId, mediaType, seasonNum, episodeNum)`
+returning a Promise of stream objects, using only `var`/`function`,
+standard `fetch` and Promise chains (no Node APIs), so it runs in Nuvio's
+Hermes/QuickJS runtime.
+
+- **Never an embed URL**: `stream.url` is only ever a direct `.m3u8`/`.mp4`
+  extracted from a player API or playlist, with `Referer`/`User-Agent`
+  headers. A provider that cannot resolve one returns `[]` (omitted) —
+  the final filter drops anything that is not `.m3u8`/`.mp4`.
+- **Every server, every real quality**: BingeAPI's ticket-protected
+  player API (`sources` -> per-server `resolve`, payload decryption in
+  pure JS SHA-256) enumerates *all* servers that have the title; each
+  resolved master (including XOR-obfuscated `master.txt`, decoded
+  byte-exact when `arrayBuffer` is available) is fetched and split per
+  real `#EXT-X-STREAM-INF` resolution into entries like
+  `BingeAPI - Sirius - 1080p`, `BingeAPI - Markab - 720p` pointing at that
+  variant's exact URL (one `Auto` entry for single-quality playlists).
+  No invented quality strings.
+- **VidSrc.sh**: TMDB id via the `/info` probe for IMDb ids, plain
+  data-API `stream_urls` first, then embed-page scraping (one iframe
+  level). WASM-encrypted data-API payloads are omitted rather than
+  faked in the plugin runtime — the server addon above decrypts those.
+- **Get it**: a running install serves the file at
+  `https://<this-host>/nuvio-plugin.js` (or take it from the repo) and
+  paste its contents into Nuvio's plugin editor.
+- **Verify offline**: `node --check nuvio-plugin.js` (syntax) and
+  `node nuvio-plugin.test.cjs` (mocked-fetch end-to-end: SHA-256
+  vectors, player-crypto round-trip, per-server × per-quality split,
+  failure -> `[]`).
