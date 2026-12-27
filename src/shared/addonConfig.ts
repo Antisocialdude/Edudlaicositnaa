@@ -268,7 +268,7 @@ export function buildStremioManifestFromAddonConfig(
 
   return {
     id: `uk.gurubox.addon.${encodedConfig.slice(0, 12).toLowerCase().replace(/[^a-z0-9]/g, 'x')}`,
-    version: '1.2.4',
+    version: '1.2.5',
     name: 'GuruBox',
     description:
       enabledNames.length > 0

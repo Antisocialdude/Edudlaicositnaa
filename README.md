@@ -62,7 +62,7 @@ For every stream, the server now resolves an in-app-playable `url` first:
 
 Playback modes (`cfg.playbackMode`, encoded in the manifest URL):
 
-- `inapp` (default) — in-app first, `/watch` browser fallback.
+- `inapp` (default) — in-app first; fallback is the provider's own player.
 - `failover` (legacy installs) — also tries in-app first; fallback is the
   `/watch` failover player with 1-click server switching.
 - `direct` (legacy installs) — also tries in-app first; fallback is the raw
@@ -72,6 +72,42 @@ Playback modes (`cfg.playbackMode`, encoded in the manifest URL):
 > old `failover`/`direct` modes now attempt in-app playback too, so no
 > reinstall is needed. Re-copying the manifest URL picks up the new
 > `inapp` default explicitly.
+
+## In-app extraction status (please read)
+
+The built-in `.m3u8` extractors are implemented and verified against the
+provider protocols (offline fixture tests + the same flows used by public
+scraper projects). Whether a given stream resolves to in-app playback at
+runtime depends on the **egress IP reputation of the host running this
+addon**: these providers put their *data* endpoints behind Cloudflare bot
+rules that block many datacenter IPs while serving the public pages
+normally. Live testing from Render's shared free-tier IP showed:
+
+- **AniPM** — `403` on every path of anipm.pk / ani.pm / ani.nz (same
+  operator). The chain itself works end-to-end from unflagged IPs.
+- **VidFast** — page + worker token steps succeed; the server-list POST
+  to vidfast.vc returns `404` from datacenter IPs.
+- **VidSrc** — `data.vidsrcme.ru` answers a bot-wall page and
+  `data.vidsrc.sh` returns `403` from datacenter IPs.
+- **VidMario** — embed page itself returns `403` from datacenter IPs.
+- **BingeAPI / VidNext** — pages load, but their players build stream
+  URLs purely in JS; no direct media URL is exposed to scrape.
+
+When a provider is blocked this way the stream falls back to that
+provider's own player page (labelled "browser") — never to this website.
+
+To get true in-app playback for the blocked providers, run this addon
+from an unflagged egress (a home server/Raspberry Pi, a VPS whose IP
+range the providers accept) — the same code resolves them there — or
+point it at an extractor you control:
+
+- `RESOLVER_ENDPOINT` — `POST {url}` → `{url, headers?|referer?}` is
+  tried before the built-in extractors.
+
+Diagnostics: stream resolution logs `[guru-extract] <host> fell back:
+<step-by-step reasons>` to the server console, and the preview endpoint
+(`/api/addon/preview-streams?type=movie&id=tt…`) includes the same
+reasons per stream as `meta.extractNotes`.
 
 ## Run
 
@@ -99,6 +135,8 @@ NODE_ENV=production npm start
 | `PORT` | Listen port (default `3000`) |
 | `PROXY_SECRET` | HMAC key for `/hls-proxy/*` tokens; set a long random value so proxied URLs survive restarts (unset = ephemeral per-process secret) |
 | `NODE_ENV=production` / `RENDER=true` | Serve the built SPA instead of the Vite dev server |
+| `RESOLVER_ENDPOINT` (optional) | External extractor tried before the built-in ones: `POST {url}` → `{url, headers?}` |
+| `VIDFAST_WORKER_URL` (optional) | VidFast token/decrypt worker; defaults to the public one — point at your own if you proxy that traffic |
 
 ## Tests
 
