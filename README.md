@@ -1,0 +1,118 @@
+# GuruBox — Nuvio / Stremio multi-server addon
+
+Stremio-protocol addon (`manifest.json` + `stream`) that returns playable
+streams from BingeAPI, VidSrc, VidNext, VidFast, VidMario (movies/TV) and
+AniPM (anime, sub/dub), with a stateless URL configuration page.
+
+## Why clicking a provider used to open a browser
+
+It was doing exactly what the addon protocol told it to. The Stremio/Nuvio
+stream object has two different fields:
+
+| Field | Meaning |
+| --- | --- |
+| `url` | Direct media file (`.m3u8`, `.mp4`, …) — played by the app's built-in player, **inside** Nuvio |
+| `externalUrl` | Web page — **opened in the system browser** by definition |
+
+All six providers serve HTML embed *players*, not media files, and this
+addon returned only `externalUrl` (with `notWebReady: true`). No setting in
+Nuvio can change that: an `externalUrl` stream can never play in-app, and
+the embed page URL isn't a media asset the native player can open either.
+
+## How in-app playback works now
+
+For every stream, the server now resolves an in-app-playable `url` first:
+
+1. **Custom resolver** (optional, Advanced settings) — if configured, its
+   `{ streamUrl, headers }` result is used.
+2. **Built-in `.m3u8` extractors** (`src/server/extractDirectStream.ts`) —
+   per-provider chains that resolve the direct source the way the
+   provider's own player does:
+   - **AniPM**: public Settlar session flow (`search → series →
+     playback-bootstrap → settlar/session → embed session`), returning the
+     HLS source plus subtitle tracks (verified against the live API).
+   - **VidFast**: page token → route-config → generate → server list →
+     stream, via the public token/decrypt worker (`VIDFAST_WORKER_URL`,
+     overridable/self-hostable).
+   - **VidSrc (vidsrc.sh / vsembed family)**: data-API `stream_urls`,
+     decrypting the WASM/ChaCha20-protected payload when present, with
+     per-request JWT token stamping handled by the proxy.
+   - **Generic follower** (BingeAPI, VidNext, VidMario): searches the embed
+     HTML (plain, JSON-escaped, and Dean-Edwards-packed JS), follows one
+     level of inner iframes, then the page's script bundles and any
+     `/api/...` endpoints they reference.
+   Results are cached (5 min hits / 60 s misses).
+3. **Signed HLS proxy** (`src/server/hlsProxy.ts`) — the extracted URL is
+   *not* handed to Nuvio raw, because those CDNs are usually
+   Referer-locked. Instead Nuvio receives
+   `https://<this-host>/hls-proxy/<hmac-token>.m3u8` (the `.m3u8` suffix
+   matters: some players sniff format from the URL). The proxy fetches the
+   upstream playlist with the provider Referer/Origin, rewrites every
+   variant/segment/key/subtitle URI back through itself, and streams
+   segments with Range support for seeking. Tokens are HMAC-signed, so
+   this is not an open proxy — only URLs this server minted can be fetched.
+4. **Fallback** — only if no direct stream can be extracted does the addon
+   emit an `externalUrl`, and the stream title says so (“browser”).
+   `inapp`/`direct` fall back to the **provider's own player page** (never
+   this website); legacy `failover` falls back to the hosted `/watch` page
+   with 1-click server switching. The proxy also handles the quirks of
+   this provider family: extension-less signed playlists (detected by
+   content peek), per-request `?token=` stamping, and JPEG-photo-prefixed
+   MPEG-TS segments (prefix stripped).
+
+Playback modes (`cfg.playbackMode`, encoded in the manifest URL):
+
+- `inapp` (default) — in-app first, `/watch` browser fallback.
+- `failover` (legacy installs) — also tries in-app first; fallback is the
+  `/watch` failover player with 1-click server switching.
+- `direct` (legacy installs) — also tries in-app first; fallback is the raw
+  provider embed URL.
+
+> **Already installed in Nuvio?** Just redeploy — installs encoded with the
+> old `failover`/`direct` modes now attempt in-app playback too, so no
+> reinstall is needed. Re-copying the manifest URL picks up the new
+> `inapp` default explicitly.
+
+## Run
+
+```sh
+npm install --legacy-peer-deps   # or: bun install
+cp .env.example .env             # set PROXY_SECRET in production
+npm run dev                      # http://localhost:3000
+```
+
+Install in Nuvio: copy the manifest URL from the configure page →
+Nuvio **Settings → Addons → Add**, paste, install. The same URL works in
+Stremio.
+
+Production build:
+
+```sh
+npm run build
+NODE_ENV=production npm start
+```
+
+## Environment
+
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | Listen port (default `3000`) |
+| `PROXY_SECRET` | HMAC key for `/hls-proxy/*` tokens; set a long random value so proxied URLs survive restarts (unset = ephemeral per-process secret) |
+| `NODE_ENV=production` / `RENDER=true` | Serve the built SPA instead of the Vite dev server |
+
+## Tests
+
+```sh
+npm test   # extraction helpers, token signing, playlist rewriting,
+           # plus an end-to-end proxy round-trip vs a local
+           # Referer-locked upstream
+```
+
+## Layout
+
+- `server.ts` — addon protocol endpoints, stream resolution, HLS proxy wiring
+- `src/server/extractDirectStream.ts` — embed page → direct media URL
+- `src/server/hlsProxy.ts` — signed tokens, playlist rewriting, media proxy
+- `src/shared/addonConfig.ts` — stateless config encoding (`/<config>/manifest.json`), manifest builder
+- `src/shared/nuvioConfig.ts` — provider definitions and embed URL builders
+- `src/components/` — configurator UI, stream preview, `/watch` failover player

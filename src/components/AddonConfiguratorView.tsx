@@ -147,7 +147,11 @@ export function AddonConfiguratorView({
           <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-xs text-[#9AA2B1]">
             <span className="tabular-nums">
               {enabledCount} of {orderedServers.length} servers active ·{' '}
-              {config.playbackMode === 'failover' ? 'Smart failover player' : 'Direct embed links'}
+              {config.playbackMode === 'inapp'
+                ? 'In-app playback'
+                : config.playbackMode === 'failover'
+                  ? 'In-app + failover page'
+                  : 'In-app + embed fallback'}
             </span>
             <div className="flex items-center gap-4">
               <button
@@ -360,18 +364,19 @@ export function AddonConfiguratorView({
             {/* Playback Mode */}
             <div className="space-y-2">
               <span className="block text-xs font-medium text-[#9AA2B1]">Stream Link Mode</span>
-              <div className="grid grid-cols-2 rounded-lg border border-white/[0.08] bg-[#0B0D11] p-0.5">
+              <div className="grid grid-cols-3 rounded-lg border border-white/[0.08] bg-[#0B0D11] p-0.5">
                 {(
                   [
+                    { id: 'inapp', label: 'In-App Playback' },
                     { id: 'failover', label: 'Failover Player' },
-                    { id: 'direct', label: 'Direct Embed URL' },
+                    { id: 'direct', label: 'Embed Link' },
                   ] as const
                 ).map((mode) => (
                   <button
                     key={mode.id}
                     type="button"
                     onClick={() => onChangeConfig({ ...config, playbackMode: mode.id })}
-                    className={`rounded-md py-2 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    className={`rounded-md py-2 text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
                       config.playbackMode === mode.id
                         ? 'bg-[#E5A93C] text-[#111318]'
                         : 'text-[#9AA2B1] hover:text-[#F1F3F5]'
@@ -382,9 +387,11 @@ export function AddonConfiguratorView({
                 ))}
               </div>
               <p className="text-[11px] text-[#687080] leading-relaxed">
-                {config.playbackMode === 'failover'
-                  ? 'Clicking a stream opens our hosted watch page with 1-click switching across all enabled servers if a player fails.'
-                  : 'Clicking a stream opens the raw provider embed URL directly in your browser or WebView.'}
+                {config.playbackMode === 'inapp'
+                  ? 'Streams play inside Nuvio/Stremio’s own player: built-in .m3u8 extractors (AniPM session API, VidFast token chain, VidSrc data API) resolve each provider’s direct HLS link, proxied with its Referer as a playable .m3u8 URL. If a provider still can’t be resolved, that stream opens the provider’s own player in your browser — never this website — and is labelled as such.'
+                  : config.playbackMode === 'failover'
+                    ? 'Same in-app playback first. Only if a provider’s direct stream can’t be extracted does the click open our hosted failover page, with 1-click switching across all enabled servers.'
+                    : 'Same in-app playback first. Only if a provider’s direct stream can’t be extracted does the click open the raw provider embed page in your browser.'}
               </p>
             </div>
 
@@ -652,7 +659,7 @@ export function AddonConfiguratorView({
         <div className="flex items-start gap-3 rounded-xl border border-white/[0.08] bg-[#13161C]/70 px-4 py-3.5 text-xs text-[#9AA2B1] leading-relaxed">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#E5A93C]" />
           <p>
-            Unlike PenguPlay’s private `.m3u8` scrapers, these six sites serve Cloudflare-protected web embed players rather than raw video URLs. So this addon uses Stremio/Nuvio’s <span className="font-mono-tabular text-[#F1F3F5]">externalUrl</span> protocol: pick <span className="text-[#F1F3F5]">Failover Player</span> to open streams with instant 1-click switching between servers, or plug in your own extractor endpoint under Advanced if you want direct in-app HLS streams.
+            These six sites serve web embed players, not raw video files — and Nuvio/Stremio only play a stream’s <span className="font-mono-tabular text-[#F1F3F5]">url</span> inside the app, while <span className="font-mono-tabular text-[#F1F3F5]">externalUrl</span> always opens a browser. So the server runs built-in <span className="font-mono-tabular text-[#F1F3F5]">.m3u8</span> extractors per provider — AniPM’s Settlar session API, VidFast’s encrypted-token chain, VidSrc’s data API — and returns the resolved direct HLS link as <span className="font-mono-tabular text-[#F1F3F5]">url</span> through a built-in Referer-aware proxy, which is what makes playback happen inside Nuvio. Providers whose player only reveals its source to executed JavaScript (BingeAPI, VidNext, VidMario) are handled by a generic bundle/API follower and may still fall back to opening the provider’s own player in your browser (see Preview Streams). Your own extractor endpoint can still be plugged in under Advanced and takes precedence.
           </p>
         </div>
       </section>

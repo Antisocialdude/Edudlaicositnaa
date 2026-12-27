@@ -19,6 +19,9 @@ interface PreviewStream {
     priority: number;
     usedIdType: string;
     usedIdValue: string;
+    playback?: 'in-app' | 'browser';
+    upstreamUrl?: string;
+    proxiedUrl?: string;
   };
 }
 
@@ -426,6 +429,20 @@ export function AddonPreviewView({
                       {line}
                     </p>
                   ))}
+                  {(stream.meta?.playback || (stream.url ? 'in-app' : 'browser')) === 'in-app' ? (
+                    <p className="mt-0.5 text-[11px] font-medium text-[#34D399]">
+                      ▶ Plays inside Nuvio/Stremio
+                      {stream.meta?.upstreamUrl ? (
+                        <span className="font-mono-tabular font-normal text-[#687080]">
+                          {' '}· {stream.meta.upstreamUrl}
+                        </span>
+                      ) : null}
+                    </p>
+                  ) : (
+                    <p className="mt-0.5 text-[11px] text-[#E5A93C]">
+                      No direct stream found — opens in browser
+                    </p>
+                  )}
                 </div>
               </div>
 

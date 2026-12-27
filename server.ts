@@ -19,6 +19,15 @@ import {
   decodeAddonConfig,
   encodeAddonConfig,
 } from './src/shared/addonConfig.ts';
+import {
+  extractDirectStreamUrl,
+  type ExtractContext,
+} from './src/server/extractDirectStream.ts';
+import {
+  buildProxiedChildUrl,
+  buildProxiedStreamUrl,
+  createHlsProxyHandler,
+} from './src/server/hlsProxy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -218,11 +227,103 @@ async function maybeResolveDirectStreamUrl(
   }
 }
 
+/**
+ * Resolve an in-app-playable stream URL for a provider embed page.
+ *
+ * Nuvio/Stremio only play `url` fields inside their built-in player;
+ * `externalUrl` is, by the addon spec, handed to the system browser — which
+ * is why embed-only streams "take me to a browser". So before falling back
+ * to any externalUrl we try, in order:
+ *   1. the user's optional custom resolver endpoint, then
+ *   2. built-in extraction of the direct .m3u8/.mp4 the embed page loads.
+ * The upstream URL is then wrapped in our signed HLS proxy (it ends in
+ * .m3u8 and carries the provider Referer), because raw CDN URLs are
+ * typically Referer-locked and players sniff format from the URL suffix.
+ * Returns null when no direct stream can be found — callers then emit the
+ * legacy externalUrl fallback, clearly labelled as opening in a browser.
+ */
+async function resolveInAppStreamUrl(
+  cfg: AddonConfig,
+  baseUrl: string,
+  embedUrl: string,
+  ctx: ExtractContext = {}
+): Promise<{
+  url: string;
+  upstreamUrl: string;
+  subtitles?: Array<{ id: string; url: string; lang: string }>;
+} | null> {
+  const wrapSubtitles = (
+    extracted: {
+      subtitles?: Array<{ url: string; lang: string; label: string; isDefault?: boolean }>;
+      headers: Record<string, string>;
+      genTokenUrl?: string;
+    }
+  ) =>
+    extracted.subtitles?.length
+      ? extracted.subtitles.map((s, i) => ({
+          id: `${s.lang || 'sub'}-${i}`,
+          // Route subtitle files through the proxy too: provider subtitle
+          // URLs are usually Referer-locked signed objects.
+          url: buildProxiedChildUrl(
+            baseUrl,
+            s.url,
+            extracted.headers.Referer || embedUrl,
+            extracted.headers,
+            extracted.genTokenUrl
+          ),
+          lang: s.lang || s.label || 'und',
+        }))
+      : undefined;
+
+  if (cfg.resolverUrl) {
+    const resolved = await maybeResolveDirectStreamUrl(cfg.resolverUrl, embedUrl);
+    if (resolved) {
+      return {
+        url: buildProxiedStreamUrl(
+          baseUrl,
+          resolved.url,
+          resolved.headers?.Referer || resolved.headers?.referer || embedUrl,
+          resolved.headers
+        ),
+        upstreamUrl: resolved.url,
+      };
+    }
+  }
+  try {
+    const extracted = await extractDirectStreamUrl(embedUrl, ctx);
+    if (extracted) {
+      return {
+        url: buildProxiedStreamUrl(
+          baseUrl,
+          extracted.url,
+          extracted.headers.Referer || embedUrl,
+          extracted.headers,
+          extracted.genTokenUrl
+        ),
+        upstreamUrl: extracted.url,
+        subtitles: wrapSubtitles(extracted),
+      };
+    }
+  } catch {
+    // extraction is best-effort; fall through to the browser fallback
+  }
+  return null;
+}
+
+/** Browser fallback target when no direct stream could be extracted. */
+function browserFallbackUrl(cfg: AddonConfig, watchUrl: string, embedUrl: string): string {
+  // Legacy 'failover' opens our hosted /watch page (1-click server
+  // switching). 'inapp'/'direct' open the provider's own player directly —
+  // clicking a stream should never land the user on *this* website.
+  return cfg.playbackMode === 'failover' ? watchUrl : embedUrl;
+}
+
 interface AddonStreamItem {
   name: string;
   title: string;
   url?: string;
   externalUrl?: string;
+  subtitles?: Array<{ id: string; url: string; lang: string }>;
   behaviorHints?: Record<string, unknown>;
   meta?: {
     serverId: string;
@@ -235,6 +336,12 @@ interface AddonStreamItem {
     priority: number;
     usedIdType: string;
     usedIdValue: string;
+    /** 'in-app' = playable `url` via HLS proxy; 'browser' = externalUrl-only fallback. */
+    playback?: 'in-app' | 'browser';
+    /** Direct upstream media URL behind the proxy (in-app streams only). */
+    upstreamUrl?: string;
+    /** Proxied in-app URL handed to Nuvio/Stremio (in-app streams only). */
+    proxiedUrl?: string;
   };
 }
 
@@ -400,6 +507,17 @@ async function resolveAddonStreams(
       if (allowDub) tracks.push('dub');
       if (tracks.length === 0) tracks.push('sub');
 
+      // Collect every candidate first, then resolve in-app playback in
+      // parallel — extraction involves network fetches per source.
+      const animeCandidates: Array<{
+        track: AnimeAudio;
+        src: 'ani' | 'mal';
+        embedUrl: string;
+        watchUrl: string;
+        usedIdType: string;
+        usedIdValue: string;
+      }> = [];
+
       for (const track of tracks) {
         const sourcesToEmit =
           cfg.animeSource === 'mal'
@@ -437,33 +555,53 @@ async function resolveAddonStreams(
           if (anilistId) watchParams.set('ani', anilistId);
           if (malId) watchParams.set('mal', malId);
           if (title) watchParams.set('title', title);
-          const watchUrl = `${cleanBase}/watch?${watchParams.toString()}`;
 
-          const directResolved = cfg.resolverUrl
-            ? await maybeResolveDirectStreamUrl(cfg.resolverUrl, resolved.url)
-            : null;
+          animeCandidates.push({
+            track,
+            src,
+            embedUrl: resolved.url,
+            watchUrl: `${cleanBase}/watch?${watchParams.toString()}`,
+            usedIdType: resolved.usedIdType,
+            usedIdValue: resolved.usedIdValue,
+          });
+          // Legacy 'direct' mode emitted only the primary AniList/MAL source.
+          if (cfg.playbackMode === 'direct') break;
+        }
+      }
 
-          const srcLabel = src === 'ani' ? 'AniList' : 'MAL';
-          const qualityLabel = cfg.defaultQuality === 'Auto' ? aniServer.maxQuality : cfg.defaultQuality;
+      const animeItems = await Promise.all(
+        animeCandidates.map(async (cand, idx) => {
+          const inApp = await resolveInAppStreamUrl(cfg, baseUrl, cand.embedUrl, {
+            serverId: 'anime_anipm',
+            kind: 'anime',
+            anilistId,
+            malId,
+            episode,
+            audio: cand.track,
+            title: title || undefined,
+          });
+          const srcLabel = cand.src === 'ani' ? 'AniList' : 'MAL';
+          const qualityLabel =
+            cfg.defaultQuality === 'Auto' ? aniServer.maxQuality : cfg.defaultQuality;
           const item: AddonStreamItem = {
-            name: `GuruBox\n${track.toUpperCase()} · ${qualityLabel}`,
-            title: `AniPM (${srcLabel}) · ${track.toUpperCase()}${epMetaLabel}\n${
-              directResolved ? 'Direct stream' : cfg.playbackMode === 'failover' ? 'Smart failover player' : resolved.url
+            name: `GuruBox\n${cand.track.toUpperCase()} · ${qualityLabel}`,
+            title: `AniPM (${srcLabel}) · ${cand.track.toUpperCase()}${epMetaLabel}\n${
+              inApp ? '▶ Direct stream · plays in-app' : 'Opens in browser (no direct stream found)'
             }`,
-            ...(directResolved
+            ...(inApp
               ? {
-                  url: directResolved.url,
+                  url: inApp.url,
+                  ...(inApp.subtitles?.length ? { subtitles: inApp.subtitles } : {}),
                   behaviorHints: {
                     notWebReady: false,
-                    bingeGroup: `gurubox-anime-${track}`,
-                    ...(directResolved.headers ? { proxyHeaders: { request: directResolved.headers } } : {}),
+                    bingeGroup: `gurubox-anime-${cand.track}`,
                   },
                 }
               : {
-                  externalUrl: cfg.playbackMode === 'failover' ? watchUrl : resolved.url,
+                  externalUrl: browserFallbackUrl(cfg, cand.watchUrl, cand.embedUrl),
                   behaviorHints: {
                     notWebReady: true,
-                    bingeGroup: `gurubox-anime-${track}`,
+                    bingeGroup: `gurubox-anime-${cand.track}`,
                   },
                 }),
           };
@@ -474,24 +612,38 @@ async function resolveAddonStreams(
               serverName: aniServer.name,
               domain: aniServer.domain,
               quality: qualityLabel,
-              audio: track.toUpperCase(),
-              directEmbedUrl: resolved.url,
-              watchUrl,
-              priority: streams.length + 1,
-              usedIdType: resolved.usedIdType,
-              usedIdValue: resolved.usedIdValue,
+              audio: cand.track.toUpperCase(),
+              directEmbedUrl: cand.embedUrl,
+              watchUrl: cand.watchUrl,
+              priority: idx + 1,
+              usedIdType: cand.usedIdType,
+              usedIdValue: cand.usedIdValue,
+              playback: inApp ? 'in-app' : 'browser',
+              ...(inApp
+                ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url }
+                : {}),
             };
           }
 
-          streams.push(item);
-          // Only add the secondary AniList/MAL backup entry if user enabled failover
-          if (cfg.playbackMode === 'direct') break;
-        }
-      }
+          return item;
+        })
+      );
+      streams.push(...animeItems);
     }
   } else {
     const vodServers = orderedServers.filter((s) => s.category === 'vod');
-    let rank = 1;
+
+    // Build candidates synchronously (priority order), then resolve in-app
+    // playback for all of them in parallel.
+    const vodCandidates: Array<{
+      srv: (typeof vodServers)[number];
+      embedUrl: string;
+      watchUrl: string;
+      usedIdType: string;
+      usedIdValue: string;
+      rank: number;
+    }> = [];
+
     for (const srv of vodServers) {
       const selection: MediaSelection = {
         kind,
@@ -509,7 +661,6 @@ async function resolveAddonStreams(
       const resolved = resolveEmbedUrl(srv, selection);
       if (!resolved.url) continue;
 
-      const qualityLabel = cfg.defaultQuality === 'Auto' ? srv.maxQuality : cfg.defaultQuality;
       const watchParams = new URLSearchParams({
         c: encodedConfig,
         type: kind,
@@ -522,55 +673,77 @@ async function resolveAddonStreams(
         watchParams.set('ep', String(episode));
       }
       if (title) watchParams.set('title', title);
-      const watchUrl = `${cleanBase}/watch?${watchParams.toString()}`;
 
-      const directResolved = cfg.resolverUrl
-        ? await maybeResolveDirectStreamUrl(cfg.resolverUrl, resolved.url)
-        : null;
-
-      const qualityChoicesLine =
-        cfg.qualities.length > 0 ? cfg.qualities.join(' / ') : qualityLabel;
-
-      const item: AddonStreamItem = {
-        name: `${srv.name}\n${qualityLabel}`,
-        title: `${srv.name} · ${srv.domain} · Priority #${rank}\n${qualityChoicesLine} · ${
-          resolved.usedIdType.toUpperCase()
-        } ${resolved.usedIdValue}`,
-        ...(directResolved
-          ? {
-              url: directResolved.url,
-              behaviorHints: {
-                notWebReady: false,
-                bingeGroup: `gurubox-${srv.id}`,
-                ...(directResolved.headers ? { proxyHeaders: { request: directResolved.headers } } : {}),
-              },
-            }
-          : {
-              externalUrl: cfg.playbackMode === 'failover' ? watchUrl : resolved.url,
-              behaviorHints: {
-                notWebReady: true,
-                bingeGroup: `gurubox-${srv.id}`,
-              },
-            }),
-      };
-
-      if (includeMeta) {
-        item.meta = {
-          serverId: srv.id,
-          serverName: srv.name,
-          domain: srv.domain,
-          quality: qualityLabel,
-          directEmbedUrl: resolved.url,
-          watchUrl,
-          priority: rank,
-          usedIdType: resolved.usedIdType,
-          usedIdValue: resolved.usedIdValue,
-        };
-      }
-
-      streams.push(item);
-      rank += 1;
+      vodCandidates.push({
+        srv,
+        embedUrl: resolved.url,
+        watchUrl: `${cleanBase}/watch?${watchParams.toString()}`,
+        usedIdType: resolved.usedIdType,
+        usedIdValue: resolved.usedIdValue,
+        rank: vodCandidates.length + 1,
+      });
     }
+
+    const vodItems = await Promise.all(
+      vodCandidates.map(async (cand) => {
+        const { srv } = cand;
+        const inApp = await resolveInAppStreamUrl(cfg, baseUrl, cand.embedUrl, {
+          serverId: srv.id,
+          kind,
+          tmdbId: tmdbId || undefined,
+          imdbId: imdbId || undefined,
+          season,
+          episode,
+          title: title || undefined,
+        });
+        const qualityLabel =
+          cfg.defaultQuality === 'Auto' ? srv.maxQuality : cfg.defaultQuality;
+        const qualityChoicesLine =
+          cfg.qualities.length > 0 ? cfg.qualities.join(' / ') : qualityLabel;
+
+        const item: AddonStreamItem = {
+          name: `${srv.name}\n${qualityLabel}`,
+          title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${qualityChoicesLine} · ${
+            cand.usedIdType.toUpperCase()
+          } ${cand.usedIdValue} · ${inApp ? '▶ plays in-app' : 'browser'}`,
+          ...(inApp
+            ? {
+                url: inApp.url,
+                ...(inApp.subtitles?.length ? { subtitles: inApp.subtitles } : {}),
+                behaviorHints: {
+                  notWebReady: false,
+                  bingeGroup: `gurubox-${srv.id}`,
+                },
+              }
+            : {
+                externalUrl: browserFallbackUrl(cfg, cand.watchUrl, cand.embedUrl),
+                behaviorHints: {
+                  notWebReady: true,
+                  bingeGroup: `gurubox-${srv.id}`,
+                },
+              }),
+        };
+
+        if (includeMeta) {
+          item.meta = {
+            serverId: srv.id,
+            serverName: srv.name,
+            domain: srv.domain,
+            quality: qualityLabel,
+            directEmbedUrl: cand.embedUrl,
+            watchUrl: cand.watchUrl,
+            priority: cand.rank,
+            usedIdType: cand.usedIdType,
+            usedIdValue: cand.usedIdValue,
+            playback: inApp ? 'in-app' : 'browser',
+            ...(inApp ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url } : {}),
+          };
+        }
+
+        return item;
+      })
+    );
+    streams.push(...vodItems);
   }
 
   return {
@@ -672,6 +845,17 @@ async function startServer(): Promise<void> {
       res.status(500).json({ streams: [] });
     }
   });
+
+  // =========================================================================
+  // IN-APP HLS PROXY — stream.url values handed to Nuvio/Stremio point here.
+  // Tokens minted by resolveInAppStreamUrl encode the upstream direct
+  // stream + provider Referer; playlists are rewritten to route every
+  // variant/segment back through this same proxy. This must be registered
+  // before the SPA fallback / Vite middleware below.
+  // =========================================================================
+  const hlsProxyHandler = createHlsProxyHandler(getBaseUrl);
+  app.all('/hls-proxy/:token', hlsProxyHandler);
+  app.all('/hls-proxy/:token/*', hlsProxyHandler);
 
   // Rich preview endpoint used by the configurator UI to display exact addon stream cards
   app.get('/api/addon/preview-streams', async (req: Request, res: Response) => {

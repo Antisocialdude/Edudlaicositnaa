@@ -9,7 +9,17 @@ import {
   sanitizeHex,
 } from './nuvioConfig.ts';
 
-export type PlaybackMode = 'failover' | 'direct';
+/**
+ * - 'inapp':    extract a direct HLS/mp4 URL server-side and return it as the
+ *               stream's `url` (via our HLS proxy) so Nuvio/Stremio play it in
+ *               their built-in player. Falls back to the browser /watch page
+ *               only when a provider's direct stream cannot be extracted.
+ * - 'failover': legacy saved configs. Also tries in-app playback first, and
+ *               falls back to the hosted /watch failover player page.
+ * - 'direct':   legacy saved configs. Also tries in-app playback first, and
+ *               falls back to the raw provider embed URL in the browser.
+ */
+export type PlaybackMode = 'inapp' | 'failover' | 'direct';
 export type AudioFilter = 'both' | 'sub' | 'dub';
 
 export interface AddonConfig {
@@ -65,7 +75,7 @@ export const DEFAULT_ADDON_CONFIG: AddonConfig = {
   audioFilter: 'both',
   animeSource: 'ani',
   partnerApi: true,
-  playbackMode: 'failover',
+  playbackMode: 'inapp',
   bingeColor: 'e5a93c',
   vidfastAutoPlay: true,
   vidfastTheme: 'ffffff',
@@ -202,7 +212,9 @@ export function decodeAddonConfig(encoded: string | undefined | null): AddonConf
       audioFilter: parsed.af === 'sub' || parsed.af === 'dub' ? parsed.af : 'both',
       animeSource: parsed.as === 'mal' ? 'mal' : 'ani',
       partnerApi: parsed.pa !== 0,
-      playbackMode: parsed.pm === 'direct' ? 'direct' : 'failover',
+      // Legacy configs encoded 'failover'/'direct'; both now also attempt
+      // in-app playback and only differ in their browser fallback target.
+      playbackMode: parsed.pm === 'direct' ? 'direct' : parsed.pm === 'failover' ? 'failover' : 'inapp',
       bingeColor: sanitizeHex(typeof parsed.bc === 'string' ? parsed.bc : undefined, 'e5a93c'),
       vidfastAutoPlay: parsed.fa !== 0,
       vidfastTheme: sanitizeHex(typeof parsed.ft === 'string' ? parsed.ft : undefined, 'ffffff'),
@@ -256,7 +268,7 @@ export function buildStremioManifestFromAddonConfig(
 
   return {
     id: `uk.gurubox.addon.${encodedConfig.slice(0, 12).toLowerCase().replace(/[^a-z0-9]/g, 'x')}`,
-    version: '1.0.0',
+    version: '1.2.0',
     name: 'GuruBox',
     description:
       enabledNames.length > 0
