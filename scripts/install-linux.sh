@@ -82,8 +82,9 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 ok "Node.js $(node --version)"
 NODE_MAJOR="$(node --version | sed 's/^v//' | cut -d. -f1)"
-if [ "$NODE_MAJOR" -lt 20 ]; then
-  warn "Node 20+ is recommended (build tooling needs it). If the build fails, upgrade from https://nodejs.org"
+NODE_MINOR="$(node --version | sed 's/^v//' | cut -d. -f2)"
+if [ "$NODE_MAJOR" -lt 20 ] || { [ "$NODE_MAJOR" = "20" ] && [ "$NODE_MINOR" -lt 19 ]; }; then
+  warn "Node ^20.19 / 22.12+ is recommended (build tooling needs it). If the build fails, upgrade Node LTS from https://nodejs.org"
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -131,7 +132,17 @@ cd "$INSTALL_DIR"
 info "Installing dependencies (first run can take a minute)..."
 npm install --legacy-peer-deps --no-audit --no-fund || die "npm install failed. See errors above."
 info "Building web UI..."
-npm run build || warn "UI build failed - continuing anyway (addon API + streams still work; only the pretty web page is missing)."
+if ! npm run build; then
+  # Rolldown (Vite 8) native binding missing = classic npm optional-deps bug,
+  # often from an interrupted first install. Clean-reinstall once.
+  warn "Build failed - likely a broken/interrupted npm install (missing native binding). Cleaning node_modules + lockfile and retrying once..."
+  rm -rf node_modules package-lock.json
+  if npm install --legacy-peer-deps --no-audit --no-fund; then
+    npm run build || warn "UI build still failing - continuing anyway (addon API + streams still work; only the pretty web page is missing)."
+  else
+    warn "Reinstall failed - continuing anyway (addon API + streams still work; only the pretty web page is missing)."
+  fi
+fi
 
 # --- Start the addon -------------------------------------------------------------
 info "Starting GuruBox addon in the background..."

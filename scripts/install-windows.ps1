@@ -130,9 +130,11 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 }
 $nodeVer = (& node --version) -replace '^v', ''
 Write-Host "[OK] Node.js $nodeVer" -ForegroundColor Green
-$nodeMajor = [int]($nodeVer.Split('.')[0])
-if ($nodeMajor -lt 20) {
-    Write-Host '[!] Warning: Node 20+ is recommended (the build tooling needs it). If the build fails below, upgrade from https://nodejs.org' -ForegroundColor Yellow
+$nodeParts = $nodeVer.Split('.')
+$nodeMajor = [int]$nodeParts[0]
+$nodeMinor = [int]$nodeParts[1]
+if ($nodeMajor -lt 20 -or ($nodeMajor -eq 20 -and $nodeMinor -lt 19)) {
+    Write-Host '[!] Warning: Node ^20.19 / 22.12+ is recommended (the build tooling needs it). If the build fails below, upgrade Node LTS from https://nodejs.org' -ForegroundColor Yellow
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -193,7 +195,19 @@ try {
     Write-Host '[*] Building web UI...' -ForegroundColor Cyan
     & npm run build
     if ($LASTEXITCODE -ne 0) {
-        Write-Host '[!] UI build failed - continuing anyway (addon API + streams still work; only the pretty web page is missing).' -ForegroundColor Yellow
+        # Rolldown (Vite 8) native binding missing = classic npm optional-deps
+        # bug, often from an interrupted first install. Clean-reinstall once.
+        Write-Host '[!] Build failed - likely a broken/interrupted npm install (missing native binding). Cleaning node_modules + lockfile and retrying once...' -ForegroundColor Yellow
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue node_modules, package-lock.json
+        & npm install --legacy-peer-deps --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host '[!] Reinstall failed - continuing anyway (addon API + streams still work; only the pretty web page is missing).' -ForegroundColor Yellow
+        } else {
+            & npm run build
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host '[!] UI build still failing - continuing anyway (addon API + streams still work; only the pretty web page is missing).' -ForegroundColor Yellow
+            }
+        }
     }
 } finally {
     Pop-Location
