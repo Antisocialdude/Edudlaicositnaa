@@ -86,7 +86,8 @@ function note(notes: string[] | undefined, message: string): void {
 function shortUrl(url: string): string {
   try {
     const u = new URL(url);
-    return `${u.hostname}${u.pathname}`;
+    const path = u.pathname.length > 70 ? `${u.pathname.slice(0, 70)}…` : u.pathname;
+    return `${u.hostname}${path}`;
   } catch {
     return url.slice(0, 80);
   }
@@ -742,24 +743,39 @@ async function extractAniPmSettlar(
   embedUrl: string,
   ctx: ExtractContext
 ): Promise<ExtractedDirectStream | null> {
-  const domain = originOf(embedUrl) || 'https://anipm.pk';
+  const embedOrigin = originOf(embedUrl) || 'https://anipm.pk';
+  // AniPM's Cloudflare zone sometimes blocks datacenter IPs on one domain
+  // (observed: HTTP 403 from Render on anipm.pk for every path) while its
+  // alternate domains stay reachable — try them all for the search step,
+  // then stick to whichever base answered.
+  const bases = Array.from(
+    new Set([embedOrigin, 'https://ani.pm', 'https://ani.nz', 'https://www.anipm.pk'])
+  );
   const episode = Math.max(1, Number(ctx.episode) || 1);
   const lang = ctx.audio === 'dub' ? 'dub' : 'sub';
-  const headers = { Referer: `${domain}/`, Accept: 'application/json' };
   const notes = ctx.notes;
+  const headersForBase = (base: string) => ({
+    Referer: `${base}/`,
+    Accept: 'application/json',
+  });
 
-  // Title resolution: caller-provided → AniPM partner API (same domain, no
-  // third-party dependency) → AniList GraphQL.
+  // Title resolution: caller-provided → AniPM partner API (no third-party
+  // dependency) → AniList GraphQL.
   let title = ctx.title?.trim() || '';
   if (!title && ctx.anilistId) {
-    const partner = await fetchJsonUpTo<{ data?: { title?: unknown } }>(
-      `${domain}/api/partner/v1/series/${encodeURIComponent(ctx.anilistId)}`,
-      headers,
-      7000,
-      {},
-      notes
-    );
-    if (typeof partner?.data?.title === 'string') title = partner.data.title;
+    for (const candidate of bases) {
+      const partner = await fetchJsonUpTo<{ data?: { title?: unknown } }>(
+        `${candidate}/api/partner/v1/series/${encodeURIComponent(ctx.anilistId)}`,
+        headersForBase(candidate),
+        7000,
+        {},
+        notes
+      );
+      if (typeof partner?.data?.title === 'string') {
+        title = partner.data.title;
+        break;
+      }
+    }
   }
   if (!title && ctx.anilistId) {
     title = await anilistTitleById(ctx.anilistId, notes);
@@ -769,18 +785,28 @@ async function extractAniPmSettlar(
     return null;
   }
 
-  const search = await fetchJsonUpTo<{ items?: Array<Record<string, unknown>> }>(
-    `${domain}/api/anime/search?q=${encodeURIComponent(title)}`,
-    headers,
-    7000,
-    {},
-    notes
-  );
-  const item = pickAniPmItem(search?.items || [], ctx);
+  let domain = bases[0];
+  let item: Record<string, unknown> | null = null;
+  for (const candidate of bases) {
+    const search = await fetchJsonUpTo<{ items?: Array<Record<string, unknown>> }>(
+      `${candidate}/api/anime/search?q=${encodeURIComponent(title)}`,
+      headersForBase(candidate),
+      7000,
+      {},
+      notes
+    );
+    const picked = pickAniPmItem(search?.items || [], ctx);
+    if (picked) {
+      domain = candidate;
+      item = picked;
+      break;
+    }
+  }
   if (!item) {
-    note(notes, `anipm: search for "${title}" returned no usable items`);
+    note(notes, `anipm: search for "${title}" returned no usable items on any known domain`);
     return null;
   }
+  const headers = headersForBase(domain);
 
   const source = typeof item.source === 'string' && item.source ? item.source : 'settlar';
   const route =
@@ -1002,8 +1028,10 @@ async function extractVidFast(
       notes
     );
 
+  // NOTE: the generated payload is a multi-segment path — it must be
+  // inserted RAW (encoding its slashes as %2F makes vidfast.vc 404).
   const encServers = await postEncrypted(
-    `${site}/${cfg.static_path}/${cfg.server_path}/${encodeURIComponent(payload)}`
+    `${site}/${cfg.static_path}/${cfg.server_path}/${payload}`
   );
   if (!encServers) {
     note(notes, 'vidfast: encrypted server-list request failed');
@@ -1020,7 +1048,7 @@ async function extractVidFast(
     const serverId = server?.data;
     if (typeof serverId !== 'string' || !serverId) continue;
     const encStream = await postEncrypted(
-      `${site}/${cfg.static_path}/${cfg.stream_path}/${encodeURIComponent(serverId)}`
+      `${site}/${cfg.static_path}/${cfg.stream_path}/${serverId}`
     );
     if (!encStream) continue;
     const decStream = await decrypt<{ data?: { url?: unknown; tracks?: unknown } }>(encStream);
@@ -1098,6 +1126,8 @@ async function extractVidSrcDataApi(
           [
             'https://data.vidsrcme.ru',
             embedHost ? `https://data.${embedHost}` : '',
+            'https://data.vsembed.ru',
+            'https://data.vidlink.pro',
           ].filter(Boolean)
         )
       );
