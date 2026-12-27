@@ -982,12 +982,47 @@ async function extractVidFast(
   const site = originOf(embedUrl) || 'https://vidfast.vc';
   const worker = vidFastWorkerBase();
 
-  const page = await fetchPageText(embedUrl, `${site}/`, 8000, notes);
-  if (!page) {
-    note(notes, 'vidfast: embed page fetch failed');
-    return null;
+  // Fetch the embed page ourselves so we can capture its session cookies:
+  // the real player's POSTs carry them (and the CSRF token is often paired
+  // with a cookie), which a bare fetch from a datacenter IP otherwise lacks.
+  let cookieHeader = '';
+  let pageText = '';
+  {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(embedUrl, {
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Referer: `${site}/`,
+        },
+      });
+      if (!res.ok) {
+        note(notes, `vidfast: embed page -> HTTP ${res.status}`);
+        return null;
+      }
+      const rawCookies: string[] =
+        typeof (res.headers as { getSetCookie?: unknown }).getSetCookie === 'function'
+          ? ((res.headers as { getSetCookie: () => string[] }).getSetCookie() ?? [])
+          : [];
+      cookieHeader = rawCookies
+        .map((c) => c.split(';')[0].trim())
+        .filter(Boolean)
+        .join('; ');
+      pageText = (await res.text()).slice(0, MAX_PAGE_CHARS);
+    } catch (err) {
+      note(notes, `vidfast: embed page -> ${errText(err)}`);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  const candidates = extractVidFastTokens(page.text);
+  note(notes, `vidfast: embed page cookies captured: ${cookieHeader ? cookieHeader.split('; ').length : 0}`);
+  const candidates = extractVidFastTokens(pageText);
   if (candidates.length === 0) {
     note(notes, 'vidfast: no "en" token found in embed page (page shape may have changed)');
     return null;
@@ -1007,7 +1042,16 @@ async function extractVidFast(
         method: 'POST',
         body: '{}',
         signal: controller.signal,
-        headers: { ...cfg.headers, 'Content-Type': 'application/json' },
+        headers: {
+          ...cfg.headers,
+          'Content-Type': 'application/json',
+          // Mimic the same-origin XHR the embed player itself sends.
+          Origin: site,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        },
       });
       if (!res.ok) {
         note(notes, `POST ${shortUrl(url)} -> HTTP ${res.status}`);
