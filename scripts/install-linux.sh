@@ -193,12 +193,25 @@ if [ "$ENABLE_TUNNEL" = "1" ]; then
     aarch64|arm64) CF_ARCH="arm64" ;;
     *) CF_ARCH="" ;;
   esac
-  if [ -n "$CF_ARCH" ] && { [ ! -x "$CLOUDFLARED_PATH" ] || [ "${UPDATE_TUNNEL:-}" = "1" ]; }; then
+  cf_size_ok() { [ -f "$CLOUDFLARED_PATH" ] && [ "$(stat -c%s "$CLOUDFLARED_PATH" 2>/dev/null || echo 0)" -ge 5000000 ]; }
+  if [ -n "$CF_ARCH" ] && { ! cf_size_ok || [ "${UPDATE_TUNNEL:-}" = "1" ]; }; then
     info "Downloading Cloudflare Tunnel (cloudflared) for universal HTTPS access..."
-    curl -fsSL --retry 3 -o "$CLOUDFLARED_PATH" \
-      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" \
-      && chmod +x "$CLOUDFLARED_PATH" \
-      || warn "Could not download cloudflared. Continuing with local/LAN URLs only."
+    downloaded=""
+    for cf_url in \
+      "https://downloads.cloudflare.com/cloudflared/cloudflared-linux-${CF_ARCH}" \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"; do
+      rm -f "$CLOUDFLARED_PATH"
+      if curl -fsSL --retry 2 --speed-limit 20480 --speed-time 20 -o "$CLOUDFLARED_PATH" "$cf_url" && cf_size_ok; then
+        downloaded=1; break
+      fi
+      warn "Download from that source was too slow/failed - trying next source..."
+    done
+    if [ -n "$downloaded" ]; then
+      chmod +x "$CLOUDFLARED_PATH"
+    else
+      rm -f "$CLOUDFLARED_PATH"
+      warn "Could not download cloudflared. Continuing with local/LAN URLs only (same-Wi-Fi Nuvio access still works in-app)."
+    fi
   fi
 
   if [ -x "$CLOUDFLARED_PATH" ]; then

@@ -74,6 +74,37 @@ function Invoke-FileDownload {
     }
 }
 
+function Invoke-SpeedGuardedDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    # Abort if throughput collapses (broken IPv6 route / throttled CDN edge
+    # can crawl at a few KB/s for hours) so callers can fall back to another
+    # source instead of appearing stuck. Partial files are removed.
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fSL --retry 2 --retry-delay 2 --speed-limit 20480 --speed-time 20 -o $Destination $Url
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+    } else {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing
+        } catch {
+            Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+    }
+    $size = (Get-Item $Destination -ErrorAction SilentlyContinue).Length
+    if (-not $size -or $size -lt 5MB) {
+        Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    return $true
+}
+
 function Get-LanIPv4 {
     try {
         $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
@@ -279,13 +310,27 @@ Write-Host "[OK] Addon healthy on port $Port" -ForegroundColor Green
 $TunnelUrl = $null
 $TunnelPid = $null
 if ($EnableTunnel) {
-    $CfUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
-    if (-not (Test-Path $CloudflaredPath) -or $env:UPDATE_TUNNEL -eq '1') {
+    $hasLocalBinary = (Test-Path $CloudflaredPath) -and ((Get-Item $CloudflaredPath -ErrorAction SilentlyContinue).Length -ge 5MB)
+    if (-not $hasLocalBinary -or $env:UPDATE_TUNNEL -eq '1') {
         Write-Host '[*] Downloading Cloudflare Tunnel (cloudflared) for universal HTTPS access...' -ForegroundColor Cyan
-        try {
-            Invoke-FileDownload -Url $CfUrl -Destination $CloudflaredPath
-        } catch {
-            Write-Host "[!] Could not download cloudflared ($($_.Exception.Message)). Continuing with local/LAN URLs only." -ForegroundColor Yellow
+        $CfUrls = @(
+            'https://downloads.cloudflare.com/cloudflared/cloudflared-windows-amd64.exe',
+            'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
+        )
+        $downloaded = $false
+        foreach ($u in $CfUrls) {
+            if (Invoke-SpeedGuardedDownload -Url $u -Destination $CloudflaredPath) { $downloaded = $true; break }
+            Write-Host "[!] Download from that source was too slow/failed - trying next source..." -ForegroundColor Yellow
+        }
+        if (-not $downloaded -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Host '[*] Trying winget (Cloudflare.cloudflared)...' -ForegroundColor Cyan
+            winget install --id Cloudflare.cloudflared -e --accept-package-agreements --accept-source-agreements | Out-Null
+            $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')
+            $cfCmd = Get-Command cloudflared -ErrorAction SilentlyContinue
+            if ($cfCmd) { $CloudflaredPath = $cfCmd.Source; $downloaded = $true }
+        }
+        if (-not $downloaded) {
+            Write-Host '[!] Could not download cloudflared. Continuing with local/LAN URLs only (same-Wi-Fi Nuvio access still works in-app).' -ForegroundColor Yellow
         }
     }
 
