@@ -29,6 +29,8 @@
 /** An additional sub-server/mirror source for the same title (e.g. VidFast's
  * other servers, VidSrc mirror URLs). The server lists each as its own
  * stream entry so users can pick a working server directly. */
+import { createHash } from 'node:crypto';
+
 export interface ExtractedAlternateStream {
   url: string;
   headers: Record<string, string>;
@@ -1351,13 +1353,13 @@ async function extractVidSrcDataApi(
 
 /**
  * BingeAPI's 14 internal servers, in the player's default order (public
- * docs table: number -> name). Each server has its own library/qualities,
- * and the documented `servers=<num>` embed option makes the player try
- * that server first. Resolving every pin below (deduped by source URL)
- * lets the addon list each server as its own stream set - e.g.
- * "BingeAPI - Sirius - 4K", "BingeAPI - Sirius - 1080p", "BingeAPI -
- * Markab - 720p" - instead of one anonymous master.
+ * docs table: number -> name). Used only as a label fallback when the
+ * player's own sources list arrives unlabelled; the authoritative labels
+ * come from /api/player/sources itself. Resolving every server there
+ * (deduped by source URL) lets the addon list each server as its own
+ * stream set - e.g. "BingeAPI - Sirius - 4K", "BingeAPI - Markab - 720p".
  */
+
 export const BINGEAPI_SERVERS = [
   { num: 80, name: 'Sirius' },
   { num: 85, name: 'Markab' },
@@ -1378,7 +1380,7 @@ export const BINGEAPI_SERVERS = [
 async function mapConcurrent<T, R>(
   items: readonly T[],
   limit: number,
-  fn: (item: T) => Promise<R>
+  fn: (item: T, index: number) => Promise<R>
 ): Promise<R[]> {
   const out = new Array<R>(items.length);
   let next = 0;
@@ -1386,63 +1388,229 @@ async function mapConcurrent<T, R>(
     for (;;) {
       const i = next++;
       if (i >= items.length) return;
-      out[i] = await fn(items[i]);
+      out[i] = await fn(items[i], i);
     }
   });
   await Promise.all(workers);
   return out;
 }
 
+const BB_CRYPTO_SALT = '9e2b7c41a0f6d85b3c1e7a94f25d0b86';
+
+/**
+ * Decode the XOR-obfuscated player config embedded in BingeAPI/BingeBang
+ * play pages (`var k=[...],d=[...]` -> `window.__BB_PLAYER__={...}`).
+ * Pure function for testing.
+ */
+export function decodeBbPlayerConfig(html: string): string | null {
+  const combined = /k\s*=\s*\[([0-9,\s]+)\]\s*,\s*d\s*=\s*\[([0-9,\s]+)\]/.exec(html);
+  const keyText = combined?.[1];
+  const dataText = combined?.[2];
+  if (!keyText || !dataText) return null;
+  const key = keyText
+    .split(',')
+    .map((v) => Number(v.trim()))
+    .filter((v) => Number.isFinite(v));
+  const data = dataText
+    .split(',')
+    .map((v) => Number(v.trim()))
+    .filter((v) => Number.isFinite(v));
+  if (!key.length || !data.length) return null;
+  const out = Buffer.alloc(data.length);
+  for (let i = 0; i < data.length; i++) out[i] = data[i] ^ key[i % key.length];
+  return out.toString('utf8');
+}
+
+/**
+ * Decrypt a `{enc: "<base64url>"}` player-API payload: key =
+ * SHA256(salt + ticket), first 16 bytes are the IV, and the keystream is
+ * SHA256(key || iv || uint32be(counter)) blocks XORed with the payload.
+ * Bodies without `enc` pass through unchanged. Pure function for testing.
+ */
+export function decryptBbPayload(body: string, ticket: string): string {
+  const match = /"enc"\s*:\s*"([^"]+)"/.exec(body);
+  if (!match) return body;
+  let raw: Buffer;
+  try {
+    const b64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    raw = Buffer.from(padded, 'base64');
+  } catch {
+    return body;
+  }
+  if (raw.length <= 48) return body;
+  const key = createHash('sha256').update(BB_CRYPTO_SALT + ticket, 'utf8').digest();
+  const iv = raw.subarray(0, 16);
+  const payload = raw.subarray(16);
+  const out = Buffer.alloc(payload.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < payload.length) {
+    const counterBuf = Buffer.alloc(4);
+    counterBuf.writeUInt32BE(counter >>> 0, 0);
+    const stream = createHash('sha256')
+      .update(Buffer.concat([key, Buffer.from(iv), counterBuf]))
+      .digest();
+    const block = Math.min(32, payload.length - offset);
+    for (let i = 0; i < block; i++) out[offset + i] = payload[offset + i] ^ stream[i];
+    offset += block;
+    counter++;
+  }
+  return out.toString('utf8');
+}
+
+async function fetchBbText(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 8000
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { redirect: 'follow', signal: controller.signal, headers });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * BingeAPI resolves each internal server through its ticket-protected
+ * player API (the same player as BingeBang): decode the page ticket,
+ * GET /api/player/sources for the server list, then
+ * GET /api/player/resolve?src=<source_url> per server. Static HTML
+ * scraping can only ever find the one default source, which is why the
+ * previous servers= pinning approach collapsed to a single entry.
+ * Falls back to generic extraction when the player API is unreachable.
+ */
 async function extractBingeApiServers(
   embedUrl: string,
   ctx: ExtractContext
 ): Promise<ExtractedDirectStream | null> {
-  const pinnedUrl = (num: number): string => {
-    try {
-      const u = new URL(embedUrl);
-      u.searchParams.set('servers', String(num));
-      return u.toString();
-    } catch {
-      return embedUrl;
-    }
-  };
-  const results = await mapConcurrent(BINGEAPI_SERVERS, 4, async (srv) => {
-    try {
-      const r = await extractGeneric(pinnedUrl(srv.num), { ...ctx, notes: [] });
-      return { srv, r };
-    } catch {
-      return { srv, r: null };
-    }
-  });
-  const seen = new Set<string>();
-  const collected: Array<{ label: string; source: ExtractedDirectStream }> = [];
-  const add = (src: ExtractedDirectStream, label: string): boolean => {
-    if (seen.has(src.url)) return false;
-    seen.add(src.url);
-    collected.push({ label, source: src });
-    return true;
-  };
-  for (const { srv, r } of results) {
-    if (!r) {
-      note(ctx.notes, `bingeapi ${srv.name}: no source`);
-      continue;
-    }
-    const fresh = add(r, srv.name);
-    note(
-      ctx.notes,
-      `bingeapi ${srv.name}: ${fresh ? 'ok' : 'duplicate of an earlier server'}`
-    );
-    for (const alt of r.alternates || []) {
-      add(alt, alt.label || srv.name);
-    }
-  }
-  if (collected.length === 0) {
-    // Pinning may not be honoured by a mirror; fall back to plain extraction.
+  const origin = originOf(embedUrl);
+  const fallback = async (): Promise<ExtractedDirectStream | null> => {
     try {
       return await extractGeneric(embedUrl, ctx);
     } catch {
       return null;
     }
+  };
+  if (!origin) return fallback();
+
+  const page = await fetchPageText(embedUrl, undefined, 8000, ctx.notes);
+  if (!page) return fallback();
+  const cfgText = decodeBbPlayerConfig(page.text);
+  const ticket = cfgText ? /ticket:\s*"([^"]+)"/.exec(cfgText)?.[1] : undefined;
+  if (!cfgText || !ticket) {
+    note(ctx.notes, 'bingeapi player: no ticket config on page');
+    return fallback();
+  }
+  const sourcesRaw = /sourcesUrl:\s*"([^"]+)"/.exec(cfgText)?.[1] || '/api/player/sources';
+  let sourcesUrl: string;
+  try {
+    sourcesUrl = new URL(sourcesRaw, `${origin}/`).toString();
+  } catch {
+    sourcesUrl = `${origin}/api/player/sources`;
+  }
+  const playerHeaders: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'application/json, text/plain, */*',
+    Referer: page.finalUrl || embedUrl,
+    Origin: origin,
+    'X-BB-Player': '1',
+    'X-BB-Ticket': ticket,
+  };
+  const parseBbJson = (body: string | null): Record<string, any> | null => {
+    if (!body) return null;
+    try {
+      const value = JSON.parse(decryptBbPayload(body, ticket)) as unknown;
+      return value && typeof value === 'object' ? (value as Record<string, any>) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const sourcesJson = parseBbJson(await fetchBbText(sourcesUrl, playerHeaders));
+  const serversRaw: unknown[] = Array.isArray(sourcesJson?.servers) ? sourcesJson.servers : [];
+  if (!serversRaw.length) {
+    note(ctx.notes, `bingeapi player: sources empty/failed (${shortUrl(sourcesUrl)})`);
+    return fallback();
+  }
+
+  const mediaHeaders: Record<string, string> = {
+    Referer: `${origin}/`,
+    Origin: origin,
+    'User-Agent': BROWSER_UA,
+  };
+  const resolvedList = await mapConcurrent(serversRaw, 4, async (srvRaw, idx) => {
+    const srv =
+      srvRaw && typeof srvRaw === 'object' ? (srvRaw as Record<string, any>) : {};
+    const sourceUrl = [srv.source_url, srv.sourceUrl, srv.src].find(
+      (v): v is string => typeof v === 'string' && v.length > 0
+    );
+    if (!sourceUrl) return null;
+    const labelRaw = [srv.label, srv.name]
+      .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      ?.trim();
+    const label =
+      labelRaw && !/^server\s*\d+$/i.test(labelRaw)
+        ? labelRaw
+        : BINGEAPI_SERVERS[idx]?.name || labelRaw || `Server ${idx + 1}`;
+
+    let resolvedJson: Record<string, any> | null = null;
+    for (let attempt = 0; attempt < 2 && !resolvedJson; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+      let resolveUrl: string;
+      try {
+        const u = new URL('/api/player/resolve', `${origin}/`);
+        u.searchParams.set('src', sourceUrl);
+        resolveUrl = u.toString();
+      } catch {
+        return null;
+      }
+      const candidate = parseBbJson(await fetchBbText(resolveUrl, playerHeaders));
+      if (candidate && typeof candidate.url === 'string' && candidate.url) {
+        resolvedJson = candidate;
+      }
+    }
+    if (!resolvedJson) return null;
+    const streamUrl = resolvedJson.url as string;
+    if (!isHttps(streamUrl)) return null;
+    const subtitles = Array.isArray(resolvedJson.subtitles)
+      ? resolvedJson.subtitles
+          .map((sub: any) => {
+            if (!sub || typeof sub !== 'object' || !isHttps(sub.url)) return null;
+            const lang = String(sub.lang || sub.language || '');
+            const subLabel = String(sub.label || sub.name || lang || '');
+            return { url: sub.url as string, lang: lang || subLabel || 'und', label: subLabel || lang };
+          })
+          .filter(
+            (x): x is { url: string; lang: string; label: string } => Boolean(x)
+          )
+      : undefined;
+    return {
+      label,
+      source: {
+        url: streamUrl,
+        headers: mediaHeaders,
+        ...(subtitles && subtitles.length ? { subtitles } : {}),
+      } satisfies ExtractedDirectStream,
+    };
+  });
+
+  const seen = new Set<string>();
+  const collected: Array<{ label: string; source: ExtractedDirectStream }> = [];
+  for (const item of resolvedList) {
+    if (!item || seen.has(item.source.url)) continue;
+    seen.add(item.source.url);
+    collected.push(item);
+  }
+  if (collected.length === 0) {
+    note(ctx.notes, 'bingeapi player: no server resolved');
+    return fallback();
   }
   const [first, ...rest] = collected;
   return {

@@ -798,8 +798,6 @@ async function resolveAddonStreams(
         );
         const qualityLabel =
           cfg.defaultQuality === 'Auto' ? srv.maxQuality : cfg.defaultQuality;
-        const qualityChoicesLine =
-          cfg.qualities.length > 0 ? cfg.qualities.join(' / ') : qualityLabel;
 
         const buildMeta = (
           entry: ResolvedInAppEntry | null
@@ -829,7 +827,7 @@ async function resolveAddonStreams(
         if (!entries?.length) {
           const item: AddonStreamItem = {
             name: `${srv.name}\n${qualityLabel}`,
-            title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${qualityChoicesLine} · ${cand.usedIdType.toUpperCase()} ${cand.usedIdValue} · browser`,
+            title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${cand.usedIdType.toUpperCase()} ${cand.usedIdValue} · browser`,
             externalUrl: browserFallbackUrl(cfg, cand.watchUrl, cand.embedUrl),
             behaviorHints: {
               notWebReady: true,
@@ -848,7 +846,7 @@ async function resolveAddonStreams(
             name: entry.serverLabel
               ? `${srv.name} - ${entry.serverLabel} - ${entry.qualityLabel || qualityLabel}`
               : `${srv.name}\n${entry.qualityLabel || qualityLabel}`,
-            title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${qualityChoicesLine} · ${cand.usedIdType.toUpperCase()} ${cand.usedIdValue}${suffix ? ` · ${suffix}` : ''} · ▶ plays in-app`,
+            title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${cand.usedIdType.toUpperCase()} ${cand.usedIdValue}${suffix ? ` · ${suffix}` : ''} · ▶ plays in-app`,
             url: entry.url,
             ...(entry.subtitles?.length ? { subtitles: entry.subtitles } : {}),
             behaviorHints: {

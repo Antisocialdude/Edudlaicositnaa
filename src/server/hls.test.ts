@@ -9,11 +9,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createCipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import express from 'express';
 import {
   chacha20Xor,
   extractApiLeads,
+  decodeBbPlayerConfig,
+  decryptBbPayload,
   extractDirectStreamUrl,
   extractViaProvider,
   extractVidFastToken,
@@ -867,6 +869,39 @@ describe('generic follower: distinct-host sub-servers become alternates', () => 
 });
 
 describe('BingeAPI internal servers', () => {
+  const SALT = '9e2b7c41a0f6d85b3c1e7a94f25d0b86';
+  const TICKET = 'TESTTICKET123';
+  // Mirror of the player bundle crypto (encrypt side, for fixtures).
+  const bbEncrypt = (plain: string, ticket: string): string => {
+    const key = createHash('sha256').update(SALT + ticket, 'utf8').digest();
+    const iv = Buffer.alloc(16, 7);
+    const data = Buffer.from(plain, 'utf8');
+    const out = Buffer.alloc(data.length);
+    let offset = 0;
+    let counter = 0;
+    while (offset < data.length) {
+      const ctr = Buffer.alloc(4);
+      ctr.writeUInt32BE(counter);
+      const stream = createHash('sha256')
+        .update(Buffer.concat([key, iv, ctr]))
+        .digest();
+      const block = Math.min(32, data.length - offset);
+      for (let i = 0; i < block; i++) out[offset + i] = data[offset + i] ^ stream[i];
+      offset += block;
+      counter++;
+    }
+    return Buffer.concat([iv, out]).toString('base64url');
+  };
+  const bbPage = (): string => {
+    const cfg =
+      'window.__BB_PLAYER__={ticket:"' +
+      TICKET +
+      '",sourcesUrl:"/api/player/sources",mediaType:"movie",mediaId:550,title:"Fixture"};';
+    const key = [7, 19, 42, 101];
+    const d = [...Buffer.from(cfg, 'utf8')].map((b, i) => b ^ key[i % key.length]);
+    return `<html><script>var k=[${key.join(',')}],d=[${d.join(',')}];</script></html>`;
+  };
+
   it('parseHlsVariants labels 2160p as 4K', () => {
     const master = [
       '#EXTM3U',
@@ -880,18 +915,61 @@ describe('BingeAPI internal servers', () => {
     assert.deepEqual(variants.map((v) => v.label), ['4K', '1080p']);
   });
 
-  it('resolves each pinned server separately and dedupes fallbacks', async () => {
-    const srcByServer: Record<string, string> = {
-      '80': 'https://sirius.example.com/hls/master.m3u8',
-      '85': 'https://markab.example.com/hls/master.m3u8',
+  it('decodeBbPlayerConfig + decryptBbPayload round-trip the bundle crypto', () => {
+    const cfg = decodeBbPlayerConfig(bbPage());
+    assert.ok(cfg?.includes('__BB_PLAYER__'));
+    assert.ok(cfg?.includes(TICKET));
+    const plain = JSON.stringify({ ok: true, servers: [{ label: 'Sirius' }] });
+    const body = JSON.stringify({ enc: bbEncrypt(plain, TICKET) });
+    assert.equal(decryptBbPayload(body, TICKET), plain);
+    assert.equal(decryptBbPayload('{"ok":true}', TICKET), '{"ok":true}');
+  });
+
+  it('resolves every player server via sources + resolve (no pinning)', async () => {
+    const resolvedBySrc: Record<string, object> = {
+      'https://sirius.example.com/src/a': {
+        url: 'https://sirius.example.com/hls/master.m3u8',
+        type: 'hls',
+        subtitles: [{ url: 'https://sirius.example.com/subs/en.vtt', lang: 'en', label: 'English' }],
+      },
+      'https://markab.example.com/src/b': {
+        url: 'https://markab.example.com/hls/master.m3u8',
+        type: 'hls',
+      },
     };
+    let sawTicket = '';
     const page = http.createServer((req, res) => {
       const url = new URL(req.url || '/', 'http://fixture.local');
-      const servers = url.searchParams.get('servers') || '';
-      // Unknown/other pins fall back to the Sirius source (duplicate).
-      const src = srcByServer[servers] || 'https://sirius.example.com/hls/master.m3u8';
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<script>var s="${src}";</script>`);
+      if (url.pathname === '/embed/movie/tt1') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(bbPage());
+        return;
+      }
+      if (url.pathname === '/api/player/sources') {
+        sawTicket = String(req.headers['x-bb-ticket'] || '');
+        const payload = {
+          ok: true,
+          servers: [
+            { label: 'Sirius', quality: '4K', source_url: 'https://sirius.example.com/src/a' },
+            { label: 'Markab', quality: 'HD', source_url: 'https://markab.example.com/src/b' },
+          ],
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ enc: bbEncrypt(JSON.stringify(payload), TICKET) }));
+        return;
+      }
+      if (url.pathname === '/api/player/resolve') {
+        const src = url.searchParams.get('src') || '';
+        const payload = resolvedBySrc[src];
+        if (!payload) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ enc: bbEncrypt(JSON.stringify(payload), TICKET) }));
+        return;
+      }
+      res.writeHead(404).end();
     });
     const port = await listenOn(page);
     try {
@@ -899,9 +977,13 @@ describe('BingeAPI internal servers', () => {
         `http://127.0.0.1:${port}/embed/movie/tt1?color=e5a93c`,
         { serverId: 'guru1_bingeapi', kind: 'movie' }
       );
-      assert.ok(result, 'bingeapi servers result expected');
+      assert.ok(result, 'bingeapi player result expected');
+      assert.equal(sawTicket, TICKET);
       assert.equal(result.label, 'Sirius');
       assert.equal(result.url, 'https://sirius.example.com/hls/master.m3u8');
+      assert.equal(result.headers.Referer, `http://127.0.0.1:${port}/`);
+      assert.equal(result.subtitles?.length, 1);
+      assert.equal(result.subtitles?.[0].lang, 'en');
       const altLabels = (result.alternates || []).map((a) => a.label);
       assert.deepEqual(altLabels, ['Markab']);
       assert.equal(result.alternates?.[0].url, 'https://markab.example.com/hls/master.m3u8');
