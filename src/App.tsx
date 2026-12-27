@@ -3,143 +3,137 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
-import { TopBar } from './components/TopBar';
-import { StreamTesterView } from './components/StreamTesterView';
-import { ServersConfigView } from './components/ServersConfigView';
-import { AnimeLookupView } from './components/AnimeLookupView';
-import { PluginFilesView } from './components/PluginFilesView';
-import { InstallGuideView } from './components/InstallGuideView';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AddonTab, TopBar } from './components/TopBar';
+import { AddonConfiguratorView } from './components/AddonConfiguratorView';
+import { AddonPreviewView } from './components/AddonPreviewView';
+import { WatchPlayerView } from './components/WatchPlayerView';
 import {
-  DEFAULT_CONFIG,
+  AnimeAudio,
+  AnimeIdSource,
   DEFAULT_MEDIA,
+  MediaKind,
   MediaSelection,
-  PluginConfig,
-  QualityOption,
   ServerId,
-  getSortedServers,
-  resolveEmbedUrl,
 } from './shared/nuvioConfig';
-import { ServerProbeResult, WorkspaceTab } from './types/probe';
+import {
+  AddonConfig,
+  DEFAULT_ADDON_CONFIG,
+  buildOrderedServersFromAddonConfig,
+  decodeAddonConfig,
+  encodeAddonConfig,
+} from './shared/addonConfig';
+import { ServerProbeResult } from './types/probe';
 
-const STORAGE_KEY = 'gurubox-nuvio-config-v1';
+const STORAGE_KEY = 'gurubox-addon-config-v2';
 
-function loadSavedConfig(): PluginConfig {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<PluginConfig>;
-    if (!parsed || !Array.isArray(parsed.servers)) return DEFAULT_CONFIG;
-    const mergedServers = DEFAULT_CONFIG.servers.map((def) => {
-      const saved = parsed.servers?.find((s) => s.id === def.id);
-      return saved ? { ...def, ...saved } : def;
-    });
+function parseInitialRoute(): {
+  isStandaloneWatch: boolean;
+  initialConfig: AddonConfig;
+  initialMedia: MediaSelection;
+  initialServerId?: ServerId;
+} {
+  if (typeof window === 'undefined') {
     return {
-      ...DEFAULT_CONFIG,
-      ...parsed,
-      servers: mergedServers,
+      isStandaloneWatch: false,
+      initialConfig: DEFAULT_ADDON_CONFIG,
+      initialMedia: DEFAULT_MEDIA,
     };
-  } catch {
-    return DEFAULT_CONFIG;
   }
+
+  const pathname = window.location.pathname;
+  const search = new URLSearchParams(window.location.search);
+
+  // Standalone /watch route launched from Stremio or Nuvio stream clicks
+  if (pathname === '/watch' || pathname.startsWith('/watch/')) {
+    const rawC = search.get('c');
+    const cfg = decodeAddonConfig(rawC);
+    const rawType = search.get('type');
+    const kind: MediaKind =
+      rawType === 'anime' ? 'anime' : rawType === 'tv' || rawType === 'series' ? 'tv' : 'movie';
+    const media: MediaSelection = {
+      kind,
+      title: search.get('title') || '',
+      imdbId: search.get('imdb') || '',
+      tmdbId: search.get('tmdb') || '',
+      season: Math.max(1, Number(search.get('s')) || 1),
+      episode: Math.max(1, Number(search.get('ep')) || 1),
+      anilistId: search.get('ani') || '',
+      malId: search.get('mal') || '',
+      animeAudio: (search.get('audio') === 'dub' ? 'dub' : 'sub') as AnimeAudio,
+      animeIdSource: (search.get('src') === 'mal' ? 'mal' : 'ani') as AnimeIdSource,
+      preferredVideoId: cfg.videoIdPref,
+    };
+    const startId = search.get('start') as ServerId | null;
+    return {
+      isStandaloneWatch: true,
+      initialConfig: cfg,
+      initialMedia: media,
+      initialServerId: startId || undefined,
+    };
+  }
+
+  // /:config/configure route opened when clicking the gear icon inside Stremio/Nuvio
+  const cfgMatch = pathname.match(/^\/([^/]+)\/configure\/?$/);
+  if (cfgMatch && cfgMatch[1] && cfgMatch[1] !== 'api') {
+    return {
+      isStandaloneWatch: false,
+      initialConfig: decodeAddonConfig(decodeURIComponent(cfgMatch[1])),
+      initialMedia: DEFAULT_MEDIA,
+    };
+  }
+
+  // Restore last local configurator state
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      return {
+        isStandaloneWatch: false,
+        initialConfig: decodeAddonConfig(saved),
+        initialMedia: DEFAULT_MEDIA,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  return {
+    isStandaloneWatch: false,
+    initialConfig: DEFAULT_ADDON_CONFIG,
+    initialMedia: DEFAULT_MEDIA,
+  };
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('tester');
-  const [config, setConfig] = useState<PluginConfig>(() => loadSavedConfig());
-  const [media, setMedia] = useState<MediaSelection>(DEFAULT_MEDIA);
-  const [activeServerId, setActiveServerId] = useState<ServerId>('guru1_bingeapi');
-  const [selectedQuality, setSelectedQuality] = useState<QualityOption>(
-    () => loadSavedConfig().defaultQuality
+  const initial = useMemo(() => parseInitialRoute(), []);
+  const [standaloneWatch, setStandaloneWatch] = useState(initial.isStandaloneWatch);
+  const [activeTab, setActiveTab] = useState<AddonTab>('configure');
+  const [config, setConfig] = useState<AddonConfig>(initial.initialConfig);
+  const [watchMedia, setWatchMedia] = useState<MediaSelection>(initial.initialMedia);
+  const [watchStartServer, setWatchStartServer] = useState<ServerId | undefined>(
+    initial.initialServerId
   );
+
   const [probeResults, setProbeResults] = useState<Record<string, ServerProbeResult>>({});
   const [probingAll, setProbingAll] = useState(false);
-  const [downloadingZip, setDownloadingZip] = useState(false);
-  const [syncingHost, setSyncingHost] = useState(false);
-  const [lastSyncedLabel, setLastSyncedLabel] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
 
   const originUrl =
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 
-  const showToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
-    setToast({ message, tone });
-    window.setTimeout(() => {
-      setToast((current) => (current?.message === message ? null : current));
-    }, 3200);
-  }, []);
+  const encodedConfig = useMemo(() => encodeAddonConfig(config), [config]);
 
-  // Persist user configuration to localStorage
+  const manifestUrl = `${originUrl.replace(/\/$/, '')}/${encodedConfig}/manifest.json`;
+  const stremioInstallUrl = manifestUrl.replace(/^https?:\/\//i, 'stremio://');
+
+  // Persist locally
   useEffect(() => {
+    if (standaloneWatch) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+      window.localStorage.setItem(STORAGE_KEY, encodedConfig);
     } catch {
-      // ignore storage quota errors
+      // ignore storage errors
     }
-  }, [config]);
-
-  // Keep live server manifest mirror in sync quietly after edits
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      fetch('/api/plugin/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      }).catch(() => {
-        // silent background sync
-      });
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [config]);
-
-  const handleSyncLiveHost = useCallback(async () => {
-    setSyncingHost(true);
-    try {
-      const res = await fetch('/api/plugin/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      setLastSyncedLabel(`Synced at ${now}`);
-      showToast('Live manifest endpoints updated.');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to sync endpoints.', 'error');
-    } finally {
-      setSyncingHost(false);
-    }
-  }, [config, showToast]);
-
-  const handleDownloadZip = useCallback(async () => {
-    setDownloadingZip(true);
-    try {
-      const res = await fetch('/api/plugin/bundle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(errText || `Failed (${res.status})`);
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const safeName = config.pluginId.replace(/[^a-z0-9-_]/gi, '-') || 'gurubox';
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${safeName}-nuvio-plugin.zip`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      showToast('Downloaded Nuvio plugin ZIP bundle.');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'ZIP download failed.', 'error');
-    } finally {
-      setDownloadingZip(false);
-    }
-  }, [config, showToast]);
+  }, [encodedConfig, standaloneWatch]);
 
   const handleProbeServer = useCallback(async (serverId: ServerId, url: string) => {
     setProbeResults((prev) => ({
@@ -182,144 +176,128 @@ export default function App() {
 
   const handleProbeAll = useCallback(async () => {
     setProbingAll(true);
-    const ordered = getSortedServers(config);
+    const servers = buildOrderedServersFromAddonConfig(config);
     await Promise.all(
-      ordered.map((srv) => {
+      servers.map((srv) => {
         const target =
-          srv.category === 'anime'
-            ? resolveEmbedUrl(srv, { ...media, kind: 'anime' }).url ||
-              'https://anipm.pk/embed/ani/16498/1/sub'
-            : resolveEmbedUrl(srv, {
-                ...media,
-                kind: media.kind === 'anime' ? 'movie' : media.kind,
-              }).url || `https://${srv.domain}/`;
+          srv.id === 'anime_anipm'
+            ? 'https://anipm.pk/api/partner/v1/series/16498'
+            : srv.id === 'guru1_bingeapi'
+              ? `https://bingeapi.st/embed/movie/tt0816692?color=${config.bingeColor || 'e5a93c'}`
+              : srv.id === 'guru2_vidsrc'
+                ? 'https://vidsrc.sh/embed/movie/tt0816692'
+                : srv.id === 'guru3_vidnext'
+                  ? 'https://vidnext.pro/movie/tt0816692'
+                  : srv.id === 'guru4_vidfast'
+                    ? `https://vidfast.vc/movie/tt0816692?autoPlay=${config.vidfastAutoPlay ? 'true' : 'false'}&theme=${config.vidfastTheme || 'ffffff'}`
+                    : 'https://player.vidmario.net/embed/movie/tt0816692';
         return handleProbeServer(srv.id, target);
       })
     );
     setProbingAll(false);
-    showToast('Finished checking all configured servers.');
-  }, [config, media, handleProbeServer, showToast]);
+  }, [config, handleProbeServer]);
 
-  const handleUpdateAutoFailover = (seconds: number) => {
-    setConfig((prev) => ({ ...prev, autoFailoverSeconds: seconds }));
+  const handleLaunchWatchFromPreview = (watchUrl: string) => {
+    try {
+      const parsed = new URL(watchUrl, originUrl);
+      const q = parsed.searchParams;
+      const rawType = q.get('type');
+      const kind: MediaKind =
+        rawType === 'anime' ? 'anime' : rawType === 'tv' || rawType === 'series' ? 'tv' : 'movie';
+      setWatchMedia({
+        kind,
+        title: q.get('title') || '',
+        imdbId: q.get('imdb') || '',
+        tmdbId: q.get('tmdb') || '',
+        season: Math.max(1, Number(q.get('s')) || 1),
+        episode: Math.max(1, Number(q.get('ep')) || 1),
+        anilistId: q.get('ani') || '',
+        malId: q.get('mal') || '',
+        animeAudio: (q.get('audio') === 'dub' ? 'dub' : 'sub') as AnimeAudio,
+        animeIdSource: (q.get('src') === 'mal' ? 'mal' : 'ani') as AnimeIdSource,
+        preferredVideoId: config.videoIdPref,
+      });
+      const start = q.get('start') as ServerId | null;
+      setWatchStartServer(start || undefined);
+      setActiveTab('watch');
+    } catch {
+      setActiveTab('watch');
+    }
   };
+
+  // Dedicated standalone full-screen player when opened via /watch?c=... from Nuvio or Stremio
+  if (standaloneWatch) {
+    return (
+      <WatchPlayerView
+        config={config}
+        initialMedia={watchMedia}
+        initialServerId={watchStartServer}
+        standalone
+        onBackToConfigurator={() => {
+          window.history.pushState({}, '', `/${encodedConfig}/configure`);
+          setStandaloneWatch(false);
+          setActiveTab('configure');
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0D11] text-[#F1F3F5]">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onDownloadZip={handleDownloadZip}
-        downloading={downloadingZip}
+        stremioInstallUrl={stremioInstallUrl}
       />
 
       <main className="flex-1">
-        {activeTab === 'tester' && (
-          <StreamTesterView
+        {activeTab === 'configure' && (
+          <AddonConfiguratorView
             config={config}
-            media={media}
-            onChangeMedia={setMedia}
-            activeServerId={activeServerId}
-            onSelectServer={setActiveServerId}
-            selectedQuality={selectedQuality}
-            onSelectQuality={setSelectedQuality}
-            onUpdateAutoFailover={handleUpdateAutoFailover}
-            probeResults={probeResults}
-            onProbeServer={handleProbeServer}
-            onOpenServersTab={() => setActiveTab('servers')}
-          />
-        )}
-
-        {activeTab === 'servers' && (
-          <ServersConfigView
-            config={config}
-            media={media}
             onChangeConfig={setConfig}
+            encodedConfig={encodedConfig}
+            manifestUrl={manifestUrl}
+            stremioInstallUrl={stremioInstallUrl}
             probeResults={probeResults}
-            onProbeAll={handleProbeAll}
             probingAll={probingAll}
+            onProbeAll={handleProbeAll}
             onProbeSingle={handleProbeServer}
+            onOpenPreview={() => setActiveTab('preview')}
+            onOpenPlayer={() => setActiveTab('watch')}
           />
         )}
 
-        {activeTab === 'anime' && (
-          <AnimeLookupView
-            initialAnilistId={media.anilistId}
-            onPlayAnime={({ title, anilistId, malId, episode, audio, source }) => {
-              setMedia((prev) => ({
-                ...prev,
-                kind: 'anime',
-                title,
-                anilistId,
-                malId,
-                episode,
-                animeAudio: audio,
-                animeIdSource: source,
-              }));
-              setActiveServerId('anime_anipm');
-              setActiveTab('tester');
-            }}
-          />
-        )}
-
-        {activeTab === 'files' && (
-          <PluginFilesView
-            config={config}
+        {activeTab === 'preview' && (
+          <AddonPreviewView
+            encodedConfig={encodedConfig}
             originUrl={originUrl}
-            onDownloadZip={handleDownloadZip}
+            onLaunchWatch={handleLaunchWatchFromPreview}
           />
         )}
 
-        {activeTab === 'install' && (
-          <InstallGuideView
+        {activeTab === 'watch' && (
+          <WatchPlayerView
             config={config}
-            originUrl={originUrl}
-            onSyncLiveHost={handleSyncLiveHost}
-            syncingHost={syncingHost}
-            lastSyncedLabel={lastSyncedLabel}
-            onDownloadZip={handleDownloadZip}
+            initialMedia={watchMedia}
+            initialServerId={watchStartServer}
+            onBackToConfigurator={() => setActiveTab('configure')}
           />
         )}
       </main>
 
       <footer className="mt-10 border-t border-white/[0.06] py-5">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#687080] sm:px-6 lg:px-8">
-          <span>
-            {config.pluginName} · {config.servers.filter((s) => s.enabled).length} of{' '}
-            {config.servers.length} servers enabled
-          </span>
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setActiveTab('files')}
-              className="cursor-pointer hover:text-[#F1F3F5] transition-colors"
-            >
-              Inspect manifest.json
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('install')}
-              className="cursor-pointer hover:text-[#F1F3F5] transition-colors"
-            >
-              Install Guide
-            </button>
-          </div>
+        <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#687080] sm:px-6 lg:px-8">
+          <span>GuruBox Addon · Compatible with Nuvio &amp; Stremio</span>
+          <a
+            href={manifestUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-mono-tabular hover:text-[#F1F3F5] transition-colors"
+          >
+            /{encodedConfig.slice(0, 14)}…/manifest.json
+          </a>
         </div>
       </footer>
-
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg transition-opacity ${
-            toast.tone === 'error'
-              ? 'border-red-400/30 bg-[#1B1214] text-[#FCA5A5]'
-              : 'border-white/[0.12] bg-[#13161C] text-[#F1F3F5]'
-          }`}
-        >
-          {toast.message}
-        </div>
-      )}
     </div>
   );
 }

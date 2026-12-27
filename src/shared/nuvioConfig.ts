@@ -98,7 +98,7 @@ export const ALLOWED_CHECK_DOMAINS = [
 export const DEFAULT_SERVERS: ServerDefinition[] = [
   {
     id: 'guru1_bingeapi',
-    shortLabel: 'Guru 1',
+    shortLabel: 'BingeAPI',
     name: 'BingeAPI',
     domain: 'bingeapi.st',
     category: 'vod',
@@ -115,7 +115,7 @@ export const DEFAULT_SERVERS: ServerDefinition[] = [
   },
   {
     id: 'guru2_vidsrc',
-    shortLabel: 'Guru 2',
+    shortLabel: 'VidSrc',
     name: 'VidSrc',
     domain: 'vidsrc.sh',
     category: 'vod',
@@ -131,7 +131,7 @@ export const DEFAULT_SERVERS: ServerDefinition[] = [
   },
   {
     id: 'guru3_vidnext',
-    shortLabel: 'Guru 3',
+    shortLabel: 'VidNext',
     name: 'VidNext',
     domain: 'vidnext.pro',
     category: 'vod',
@@ -147,7 +147,7 @@ export const DEFAULT_SERVERS: ServerDefinition[] = [
   },
   {
     id: 'guru4_vidfast',
-    shortLabel: 'Guru 4',
+    shortLabel: 'VidFast',
     name: 'VidFast',
     domain: 'vidfast.vc',
     category: 'vod',
@@ -165,7 +165,7 @@ export const DEFAULT_SERVERS: ServerDefinition[] = [
   },
   {
     id: 'guru5_vidmario',
-    shortLabel: 'Guru 5',
+    shortLabel: 'VidMario',
     name: 'VidMario',
     domain: 'player.vidmario.net',
     category: 'vod',
@@ -181,7 +181,7 @@ export const DEFAULT_SERVERS: ServerDefinition[] = [
   },
   {
     id: 'anime_anipm',
-    shortLabel: 'Anime',
+    shortLabel: 'AniPM',
     name: 'AniPM',
     domain: 'anipm.pk',
     category: 'anime',
