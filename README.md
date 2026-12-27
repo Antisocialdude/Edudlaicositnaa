@@ -4,6 +4,49 @@ Stremio-protocol addon (`manifest.json` + `stream`) that returns playable
 streams from BingeAPI, VidSrc, VidNext, VidFast, VidMario (movies/TV) and
 AniPM (anime, sub/dub), with a stateless URL configuration page.
 
+## Quick Start (One Command)
+
+Run GuruBox on your **own PC** so streams resolve from your residential IP
+(the IP the providers accept) and play **inside Nuvio**. Each installer
+downloads GuruBox, generates a persistent `PROXY_SECRET`, starts the addon
+plus a free, zero-account **Cloudflare HTTPS tunnel**, and prints a
+ready-to-paste `https://…trycloudflare.com/manifest.json` URL — zero hosting
+fees, works on your phone/TV anywhere.
+
+### 1. Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/Antisocialdude/Edudlaicositnaa/main/scripts/install-windows.ps1 | iex
+```
+
+- Downloads GuruBox to `%LOCALAPPDATA%\gurubox-addon` (or installs in place when run from a local clone — e.g. double-click **`start-windows.bat`**), installs Node.js via `winget` if missing, and prints your manifest URL.
+- Re-run the same command anytime to update without changing your `PROXY_SECRET` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
+- Free Quick Tunnel URLs change when the PC restarts — re-run the command (or check `tunnel.err.log`) for the new URL. Same-Wi-Fi devices can also use the printed LAN URL (`http://<your-lan-ip>:3000/manifest.json`); if LAN devices still can't connect, run once in Admin PowerShell:
+
+  ```
+  New-NetFirewallRule -DisplayName "GuruBox Addon" -Direction Inbound -Protocol TCP -LocalPort 3000 -Profile Private -Action Allow
+  ```
+
+### 2. Linux (Bash)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Antisocialdude/Edudlaicositnaa/main/scripts/install-linux.sh | bash
+```
+
+Same flow: installs to `~/gurubox-addon`, starts the addon + HTTPS tunnel in the background (logs/PIDs in the install folder), prints your manifest URL. `DISABLE_TUNNEL=1` skips the tunnel.
+
+### 3. Manual (any platform)
+
+```sh
+npm install --legacy-peer-deps
+npm run build
+npm start
+# optional HTTPS tunnel:  cloudflared tunnel --url http://127.0.0.1:3000
+```
+
+Then install `http://<this-host>:3000/manifest.json` (or the tunnel URL) in
+Nuvio → **Settings → Addons → Add** (same URL works in Stremio).
+
 ## Why clicking a provider used to open a browser
 
 It was doing exactly what the addon protocol told it to. The Stremio/Nuvio
@@ -98,8 +141,10 @@ provider's own player page (labelled "browser") — never to this website.
 
 To get true in-app playback for the blocked providers, run this addon
 from an unflagged egress (a home server/Raspberry Pi, a VPS whose IP
-range the providers accept) — the same code resolves them there — or
-point it at an extractor you control:
+range the providers accept) — the same code resolves them there; the
+one-command installers in [Quick Start](#quick-start-one-command) set
+exactly this up (your PC + HTTPS tunnel) — or point it at an extractor
+you control:
 
 - `RESOLVER_ENDPOINT` — `POST {url}` → `{url, headers?|referer?}` is
   tried before the built-in extractors.
