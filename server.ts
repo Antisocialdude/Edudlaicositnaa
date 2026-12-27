@@ -648,7 +648,7 @@ async function resolveAddonStreams(
               ...(inApp
                 ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url }
                 : {}),
-              ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 8) } : {}),
+              ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 12) } : {}),
             };
           }
 
@@ -771,7 +771,7 @@ async function resolveAddonStreams(
             usedIdValue: cand.usedIdValue,
             playback: inApp ? 'in-app' : 'browser',
             ...(inApp ? { upstreamUrl: inApp.upstreamUrl, proxiedUrl: inApp.url } : {}),
-            ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 8) } : {}),
+            ...(extractNotes.length ? { extractNotes: extractNotes.slice(0, 12) } : {}),
           };
         }
 

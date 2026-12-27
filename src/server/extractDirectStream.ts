@@ -911,6 +911,22 @@ export function extractVidFastToken(html: string): string | null {
   return plain ? plain[1] : null;
 }
 
+export function extractVidFastTokens(html: string): string[] {
+  const found = new Set<string>();
+  for (const m of html.matchAll(/\\"en\\":\\"([^"]+)\\"/g)) {
+    if (m[1]) found.add(m[1]);
+  }
+  for (const m of html.matchAll(/"en"\s*:\s*"([^"]+)"/g)) {
+    if (m[1]) found.add(m[1]);
+  }
+  // The real site-data token is long; short matches are usually language
+  // labels ("en":"English"). Longest candidates first.
+  return [...found]
+    .filter((t) => t.length >= 8)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+}
+
 interface VidFastRouteConfig {
   static_path: string;
   server_path: string;
@@ -971,8 +987,8 @@ async function extractVidFast(
     note(notes, 'vidfast: embed page fetch failed');
     return null;
   }
-  const siteData = extractVidFastToken(page.text);
-  if (!siteData) {
+  const candidates = extractVidFastTokens(page.text);
+  if (candidates.length === 0) {
     note(notes, 'vidfast: no "en" token found in embed page (page shape may have changed)');
     return null;
   }
@@ -980,19 +996,6 @@ async function extractVidFast(
   const cfg = await getVidFastRouteConfig(notes);
   if (!cfg) {
     note(notes, `vidfast: worker route-config failed (worker=${shortUrl(worker)})`);
-    return null;
-  }
-
-  const generated = await fetchJsonUpTo<{ payload?: unknown }>(
-    `${worker}/generate`,
-    { 'Content-Type': 'application/json' },
-    8000,
-    { method: 'POST', body: JSON.stringify({ siteData }) },
-    notes
-  );
-  const payload = generated?.payload;
-  if (typeof payload !== 'string' || !payload) {
-    note(notes, 'vidfast: worker /generate returned no payload');
     return null;
   }
 
@@ -1028,21 +1031,38 @@ async function extractVidFast(
       notes
     );
 
-  // NOTE: the generated payload is a multi-segment path — it must be
-  // inserted RAW (encoding its slashes as %2F makes vidfast.vc 404).
-  const encServers = await postEncrypted(
-    `${site}/${cfg.static_path}/${cfg.server_path}/${payload}`
-  );
-  if (!encServers) {
-    note(notes, 'vidfast: encrypted server-list request failed');
-    return null;
-  }
-  const decServers = await decrypt<{ data?: Array<{ name?: unknown; data?: unknown }> }>(encServers);
-  const servers = Array.isArray(decServers?.data) ? decServers.data : [];
-  if (servers.length === 0) {
-    note(notes, 'vidfast: decrypted server list is empty');
-    return null;
-  }
+  // Try each candidate token: the worker encrypts any string, but only
+  // the real site-data token yields a server-list path vidfast.vc accepts
+  // (wrong tokens get HTTP 404).
+  for (const siteData of candidates) {
+    const generated = await fetchJsonUpTo<{ payload?: unknown }>(
+      `${worker}/generate`,
+      { 'Content-Type': 'application/json' },
+      8000,
+      { method: 'POST', body: JSON.stringify({ siteData }) },
+      notes
+    );
+    const payload = generated?.payload;
+    if (typeof payload !== 'string' || !payload) {
+      note(notes, `vidfast: worker /generate returned no payload (token len ${siteData.length})`);
+      continue;
+    }
+
+    // NOTE: the generated payload is a multi-segment path — inserted RAW
+    // (encoding its slashes as %2F makes vidfast.vc 404).
+    const encServers = await postEncrypted(
+      `${site}/${cfg.static_path}/${cfg.server_path}/${payload}`
+    );
+    if (!encServers) {
+      note(notes, `vidfast: server-list POST failed (token len ${siteData.length})`);
+      continue;
+    }
+    const decServers = await decrypt<{ data?: Array<{ name?: unknown; data?: unknown }> }>(encServers);
+    const servers = Array.isArray(decServers?.data) ? decServers.data : [];
+    if (servers.length === 0) {
+      note(notes, 'vidfast: decrypted server list is empty');
+      continue;
+    }
 
   for (const server of servers.slice(0, 4)) {
     const serverId = server?.data;
@@ -1065,6 +1085,7 @@ async function extractVidFast(
         return { url: t.file, lang: String(t.label || ''), label: String(t.label || '') };
       }),
     };
+  }
   }
   return null;
 }
