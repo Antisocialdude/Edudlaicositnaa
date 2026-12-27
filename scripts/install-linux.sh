@@ -94,7 +94,7 @@ if [ "$MANAGED" = "1" ]; then
   ZIP_URL="https://codeload.github.com/${REPO}/zip/refs/heads/${BRANCH}"
   info "Downloading latest GuruBox from $ZIP_URL ..."
   TMPDIR_INSTALL="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$TMPDIR_INSTALL/src.zip" "$ZIP_URL" || die "Download failed for $ZIP_URL"
+  curl -fsSL --retry 3 -o "$TMPDIR_INSTALL/src.zip" "$ZIP_URL" || die "Download failed for $ZIP_URL (if this repo is private, make it public or unzip a logged-in download and run scripts/install-linux.sh from there)"
   if command -v unzip >/dev/null 2>&1; then
     unzip -q -o "$TMPDIR_INSTALL/src.zip" -d "$TMPDIR_INSTALL/extract"
   else

@@ -146,6 +146,9 @@ if ($ManagedInstall) {
         Invoke-FileDownload -Url $ZipUrl -Destination $ZipPath
     } catch {
         Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host '[!] If this repo is private, GitHub returns 404 for unauthenticated downloads.' -ForegroundColor Yellow
+        Write-Host '[!] Fix: make the repo public (Settings -> General -> Danger Zone), or download the' -ForegroundColor Yellow
+        Write-Host '[!] repo ZIP while logged in, unzip it, and double-click start-windows.bat instead.' -ForegroundColor Yellow
         exit 1
     }
     if (Test-Path $ExtractDir) { Remove-Item $ExtractDir -Recurse -Force }

@@ -20,6 +20,7 @@ irm https://raw.githubusercontent.com/Antisocialdude/Edudlaicositnaa/main/script
 ```
 
 - Downloads GuruBox to `%LOCALAPPDATA%\gurubox-addon` (or installs in place when run from a local clone — e.g. double-click **`start-windows.bat`**), installs Node.js via `winget` if missing, and prints your manifest URL.
+- **Private repo?** GitHub returns `404` for the one-liner above. Either make the repo public (**Settings → General → Danger Zone → Change repository visibility → Public**), or download the repo ZIP while logged in, unzip it, and double-click `start-windows.bat` — that path works with a private repo.
 - Re-run the same command anytime to update without changing your `PROXY_SECRET` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
 - Free Quick Tunnel URLs change when the PC restarts — re-run the command (or check `tunnel.err.log`) for the new URL. Same-Wi-Fi devices can also use the printed LAN URL (`http://<your-lan-ip>:3000/manifest.json`); if LAN devices still can't connect, run once in Admin PowerShell:
 
