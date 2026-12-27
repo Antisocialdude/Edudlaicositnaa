@@ -117,6 +117,14 @@ Playback modes (`cfg.playbackMode`, encoded in the manifest URL):
 > reinstall is needed. Re-copying the manifest URL picks up the new
 > `inapp` default explicitly.
 
+Resolved HLS masters are split into **separate per-quality entries**
+(1080p, 720p, 480p, ...) and providers with internal sub-servers (VidFast's
+server list, VidSrc mirrors) list each sub-server as its own entry — pick
+whichever plays. The proxy also carries session cookies from master
+playlists to their children (some CDNs 404 without them) and logs upstream
+failures as `[hls-proxy] upstream <status> for <host/path>` in the server
+log.
+
 ## In-app extraction status (please read)
 
 The built-in `.m3u8` extractors are implemented and verified against the

@@ -328,6 +328,179 @@ async function applyGenToken(upstreamUrl: string, genUrl: string | undefined): P
  * rely on their web player to strip it; native players (ExoPlayer) choke.
  * Find the first true TS sync boundary: 0x47 repeated every 188 bytes.
  */
+/* ---- Cookie threading + HLS variant listing --------------------------- */
+
+/** Merge a Cookie header value with Set-Cookie values (new pairs win). */
+export function mergeCookieHeader(
+  existing: string | undefined,
+  setCookies: string[]
+): string {
+  const jar = new Map<string, string>();
+  const apply = (pair: string) => {
+    const trimmed = pair.split(';')[0]?.trim();
+    if (!trimmed) return;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) return;
+    jar.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+  };
+  if (existing) existing.split(';').forEach(apply);
+  setCookies.forEach(apply);
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function getSetCookies(headers: Headers): string[] {
+  const anyHeaders = headers as Headers & { getSetCookie?: unknown };
+  if (typeof anyHeaders.getSetCookie === 'function') {
+    try {
+      return (anyHeaders.getSetCookie as () => string[])() ?? [];
+    } catch {
+      return [];
+    }
+  }
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+function findHeaderValue(
+  headers: Record<string, string> | undefined,
+  name: string
+): string | undefined {
+  if (!headers) return undefined;
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+/** Headers for playlist children, carrying cookies the playlist just set. */
+export function headersWithCookies(
+  headers: Record<string, string> | undefined,
+  setCookies: string[]
+): Record<string, string> {
+  const base: Record<string, string> = { ...(headers || {}) };
+  if (!setCookies.length) return base;
+  const merged = mergeCookieHeader(findHeaderValue(base, 'cookie'), setCookies);
+  if (merged) {
+    for (const k of Object.keys(base)) {
+      if (k.toLowerCase() === 'cookie') delete base[k];
+    }
+    base.Cookie = merged;
+  }
+  return base;
+}
+
+export interface HlsVariant {
+  url: string;
+  height: number | null;
+  bandwidth: number | null;
+  label: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * Parse master-playlist variants (#EXT-X-STREAM-INF), deduped by height
+ * (best bandwidth wins), sorted best-first. Pure function for testing.
+ */
+export function parseHlsVariants(
+  playlistText: string,
+  playlistUrl: string,
+  headers: Record<string, string>
+): HlsVariant[] {
+  const lines = playlistText.split(/\r?\n/);
+  const byHeight = new Map<string, HlsVariant>();
+  let pending: { height: number | null; bandwidth: number | null } | null = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const attrs = line.slice('#EXT-X-STREAM-INF:'.length);
+      const bwMatch = /BANDWIDTH=(\d+)/i.exec(attrs);
+      const resMatch = /RESOLUTION=(\d+)x(\d+)/i.exec(attrs);
+      pending = {
+        bandwidth: bwMatch ? Number(bwMatch[1]) : null,
+        height: resMatch ? Number(resMatch[2]) : null,
+      };
+      continue;
+    }
+    if (!line || line.startsWith('#')) continue;
+    if (!pending) continue;
+    const { height, bandwidth } = pending;
+    pending = null;
+    let absolute: string;
+    try {
+      absolute = new URL(line, playlistUrl).toString();
+    } catch {
+      continue;
+    }
+    const label = height
+      ? `${height}p`
+      : bandwidth
+        ? `${Math.round(bandwidth / 1000)}k`
+        : 'Auto';
+    const variant: HlsVariant = { url: absolute, height, bandwidth, label, headers };
+    const key = height ? `h${height}` : `u${absolute}`;
+    const prev = byHeight.get(key);
+    if (!prev || (bandwidth || 0) > (prev.bandwidth || 0)) byHeight.set(key, variant);
+  }
+  return [...byHeight.values()].sort((a, b) => {
+    const ah = a.height ?? 0;
+    const bh = b.height ?? 0;
+    if (ah !== bh) return bh - ah;
+    return (b.bandwidth || 0) - (a.bandwidth || 0);
+  });
+}
+
+/**
+ * Fetch a source playlist and list its variants (for per-quality stream
+ * entries). Returns [] when the source is not a master playlist. Cookies
+ * set by the master response are merged into each variant's headers so
+ * cookie-bound CDNs keep working through the proxy. Best-effort.
+ */
+export async function fetchHlsVariants(
+  sourceUrl: string,
+  headers: Record<string, string>,
+  genTokenUrl?: string
+): Promise<HlsVariant[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const fetchUrl = await applyGenToken(sourceUrl, genTokenUrl);
+    const res = await fetch(fetchUrl, {
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'User-Agent': BROWSER_UA, Accept: '*/*', ...headers },
+    });
+    if (!res.ok) return [];
+    const text = (await res.text()).slice(0, 1_000_000);
+    if (!text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) return [];
+    const mergedHeaders = headersWithCookies(headers, getSetCookies(res.headers));
+    return parseHlsVariants(text, res.url || fetchUrl, mergedHeaders);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ---- Upstream failure logging (throttled) ------------------------------ */
+
+const upstreamFailureLog = new Map<string, number>();
+
+function logUpstreamFailure(url: string, status: number): void {
+  let display = url.slice(0, 120);
+  try {
+    const u = new URL(url);
+    display = `${u.hostname}${u.pathname.length > 80 ? `${u.pathname.slice(0, 80)}...` : u.pathname}`;
+  } catch {
+    // keep truncated raw url
+  }
+  const key = `${status} ${display}`;
+  const now = Date.now();
+  if (now - (upstreamFailureLog.get(key) || 0) < 30_000) return;
+  upstreamFailureLog.set(key, now);
+  console.warn(`[hls-proxy] upstream ${status || 'error'} for ${display}`);
+}
+
 export function findTsSyncOffset(buf: Buffer, complete: boolean): number {
   const TS_PACKET = 188;
   const limit = buf.length - TS_PACKET;
@@ -396,6 +569,7 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
       });
     } catch (err) {
       clearTimeout(headerTimer);
+      logUpstreamFailure(upstreamUrl, 0);
       if (!res.headersSent) {
         res.status(502).json({
           error: `Upstream fetch failed: ${err instanceof Error ? err.message : 'unknown error'}`,
@@ -404,6 +578,7 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
       return;
     }
     clearTimeout(headerTimer);
+    if (!upstream.ok) logUpstreamFailure(upstream.url || upstreamUrl, upstream.status);
 
     res.status(upstream.status);
     const contentType = upstream.headers.get('content-type') || '';
@@ -452,12 +627,16 @@ export function createHlsProxyHandler(getBaseUrl: (req: Request) => string) {
           done = next.done;
         }
         const text = Buffer.concat(chunks).toString('utf8');
+        const childHeaders = headersWithCookies(
+          target.h,
+          getSetCookies(upstream.headers)
+        );
         const rewritten = rewritePlaylist(
           text,
           upstream.url || upstreamUrl,
           getBaseUrl(req),
           target.r,
-          target.h,
+          childHeaders,
           target.gen
         );
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');

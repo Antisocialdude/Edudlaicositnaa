@@ -26,6 +26,18 @@
  * requests from Nuvio don't re-scrape every provider on every click.
  */
 
+/** An additional sub-server/mirror source for the same title (e.g. VidFast's
+ * other servers, VidSrc mirror URLs). The server lists each as its own
+ * stream entry so users can pick a working server directly. */
+export interface ExtractedAlternateStream {
+  url: string;
+  headers: Record<string, string>;
+  genTokenUrl?: string;
+  subtitles?: Array<{ url: string; lang: string; label: string; isDefault?: boolean }>;
+  /** Sub-server/mirror label (e.g. VidFast server name), when known. */
+  label?: string;
+}
+
 export interface ExtractedDirectStream {
   url: string;
   headers: Record<string, string>;
@@ -36,6 +48,8 @@ export interface ExtractedDirectStream {
   genTokenUrl?: string;
   /** Subtitle tracks returned alongside the source, when the provider exposes them. */
   subtitles?: Array<{ url: string; lang: string; label: string; isDefault?: boolean }>;
+  /** Additional sub-server/mirror sources for the same title, when known. */
+  alternates?: ExtractedAlternateStream[];
 }
 
 /** Everything a provider-specific extractor might need to resolve a title. */
@@ -1108,28 +1122,49 @@ async function extractVidFast(
       continue;
     }
 
-  for (const server of servers.slice(0, 4)) {
-    const serverId = server?.data;
-    if (typeof serverId !== 'string' || !serverId) continue;
-    const encStream = await postEncrypted(
-      `${site}/${cfg.static_path}/${cfg.stream_path}/${serverId}`
-    );
-    if (!encStream) continue;
-    const decStream = await decrypt<{ data?: { url?: unknown; tracks?: unknown } }>(encStream);
-    const streamUrl = decStream?.data?.url;
-    if (!isHttps(streamUrl)) {
-      note(notes, `vidfast: stream decrypt for server ${serverId} returned no https url`);
-      continue;
+    const collected: Array<{ name?: string; stream: ExtractedDirectStream }> = [];
+    for (const server of servers.slice(0, 4)) {
+      const serverId = server?.data;
+      if (typeof serverId !== 'string' || !serverId) continue;
+      const encStream = await postEncrypted(
+        `${site}/${cfg.static_path}/${cfg.stream_path}/${serverId}`
+      );
+      if (!encStream) continue;
+      const decStream = await decrypt<{ data?: { url?: unknown; tracks?: unknown } }>(encStream);
+      const streamUrl = decStream?.data?.url;
+      if (!isHttps(streamUrl)) {
+        note(notes, `vidfast: stream decrypt for server ${serverId} returned no https url`);
+        continue;
+      }
+      collected.push({
+        name: typeof server?.name === 'string' && server.name ? server.name : undefined,
+        stream: {
+          url: streamUrl,
+          headers: { Referer: `${site}/`, 'User-Agent': BROWSER_UA },
+          subtitles: pickSubtitles(decStream?.data?.tracks, (t) => {
+            if (t.kind !== 'captions' || !isHttps(t.file)) return null;
+            return { url: t.file, lang: String(t.label || ''), label: String(t.label || '') };
+          }),
+        },
+      });
     }
-    return {
-      url: streamUrl,
-      headers: { Referer: `${site}/`, 'User-Agent': BROWSER_UA },
-      subtitles: pickSubtitles(decStream?.data?.tracks, (t) => {
-        if (t.kind !== 'captions' || !isHttps(t.file)) return null;
-        return { url: t.file, lang: String(t.label || ''), label: String(t.label || '') };
-      }),
-    };
-  }
+    if (collected.length > 0) {
+      const [first, ...rest] = collected;
+      return {
+        ...first.stream,
+        ...(rest.length
+          ? {
+              alternates: rest.map((c) => ({
+                url: c.stream.url,
+                headers: c.stream.headers,
+                genTokenUrl: c.stream.genTokenUrl,
+                subtitles: c.stream.subtitles,
+                label: c.name,
+              })),
+            }
+          : {}),
+      };
+    }
   }
   return null;
 }
@@ -1253,14 +1288,26 @@ async function extractVidSrcDataApi(
     }
 
     const embedOrigin = originOf(embedUrl);
+    const streamHeaders: Record<string, string> = {
+      Referer: embedOrigin ? `${embedOrigin}/` : `${playerOrigin}/`,
+      ...(embedOrigin ? { Origin: embedOrigin } : {}),
+      'User-Agent': BROWSER_UA,
+    };
+    const genTokenUrl = isHttps(data.gen_token_url) ? data.gen_token_url : undefined;
+    const alternates = ranked.slice(1, 4).map((r) => {
+      let label = 'mirror';
+      try {
+        label = new URL(r.u).hostname;
+      } catch {
+        // keep generic label
+      }
+      return { url: r.u, headers: streamHeaders, genTokenUrl, label };
+    });
     return {
       url: ranked[0].u,
-      headers: {
-        Referer: embedOrigin ? `${embedOrigin}/` : `${playerOrigin}/`,
-        ...(embedOrigin ? { Origin: embedOrigin } : {}),
-        'User-Agent': BROWSER_UA,
-      },
-      genTokenUrl: isHttps(data.gen_token_url) ? data.gen_token_url : undefined,
+      headers: streamHeaders,
+      genTokenUrl,
+      ...(alternates.length ? { alternates } : {}),
     };
   }
   return null;

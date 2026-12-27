@@ -27,6 +27,9 @@ import {
   createHlsProxyHandler,
   decodeProxyTarget,
   encodeProxyTarget,
+  fetchHlsVariants,
+  mergeCookieHeader,
+  parseHlsVariants,
   rewritePlaylist,
 } from './hlsProxy.ts';
 
@@ -560,6 +563,126 @@ describe('proxy: extension-less playlists, gen tokens, JPEG-prefixed segments', 
       assert.equal(segRes.headers.get('content-type'), 'video/mp2t');
       const segBytes = Buffer.from(await segRes.arrayBuffer());
       assert.deepEqual(segBytes, tsSegment, 'JPEG photo prefix should be stripped');
+    } finally {
+      proxyServer.close();
+      upstream.close();
+    }
+  });
+});
+
+describe('HLS variant listing', () => {
+  it('parses STREAM-INF variants, dedupes by height, sorts best first', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360',
+      '360/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080',
+      '1080/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720',
+      '720/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080',
+      '1080-alt/index.m3u8',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",URI="audio/main.m3u8"',
+    ].join('\n');
+    const variants = parseHlsVariants(master, 'https://cdn.example.com/hls/master.m3u8', {});
+    assert.deepEqual(variants.map((v) => v.label), ['1080p', '720p', '360p']);
+    // highest-bandwidth 1080p wins the dedupe
+    assert.equal(variants[0].url, 'https://cdn.example.com/hls/1080-alt/index.m3u8');
+    assert.equal(variants[0].height, 1080);
+  });
+
+  it('mergeCookieHeader: new pairs win by name', () => {
+    assert.equal(
+      mergeCookieHeader('a=1; b=2', ['b=99; Path=/', 'c=3; HttpOnly']),
+      'a=1; b=99; c=3'
+    );
+  });
+
+  it('fetchHlsVariants carries master Set-Cookie into variant headers', async () => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/master.m3u8') {
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.apple.mpegurl',
+          'Set-Cookie': 'sid=abc123; Path=/',
+        });
+        res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nv/index.m3u8\n#EXT-X-ENDLIST\n');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const port = await listenOn(srv);
+    try {
+      const variants = await fetchHlsVariants(`http://127.0.0.1:${port}/master.m3u8`, {
+        Referer: 'https://provider.example/embed/1',
+      });
+      assert.equal(variants.length, 1);
+      assert.equal(variants[0].label, '720p');
+      assert.match(variants[0].url, /\/v\/index\.m3u8$/);
+      assert.ok(variants[0].headers.Cookie?.includes('sid=abc123'));
+    } finally {
+      srv.close();
+    }
+  });
+});
+
+describe('proxy: master Set-Cookie threads to variant + segments', () => {
+  it('plays a cookie-bound master->variant->segment chain', async () => {
+    const upstream = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://upstream.local');
+      const cookie = req.headers.cookie || '';
+      if (url.pathname === '/master.m3u8') {
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.apple.mpegurl',
+          'Set-Cookie': 'sid=abc123; Path=/',
+        });
+        res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nv/index.m3u8\n');
+        return;
+      }
+      if (url.pathname === '/v/index.m3u8') {
+        if (!cookie.includes('sid=abc123')) {
+          res.writeHead(403).end('no cookie');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end('#EXTM3U\n#EXTINF:5,\nseg.ts\n#EXT-X-ENDLIST\n');
+        return;
+      }
+      if (url.pathname === '/v/seg.ts') {
+        if (!cookie.includes('sid=abc123')) {
+          res.writeHead(403).end('no cookie');
+          return;
+        }
+        res.writeHead(200).end('SEG');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const upstreamPort = await listenOn(upstream);
+    const app = express();
+    const handler = createHlsProxyHandler((req) => `http://${req.headers.host}`);
+    app.all('/hls-proxy/:token', handler);
+    app.all('/hls-proxy/:token/*', handler);
+    const proxyServer = http.createServer(app);
+    const proxyPort = await listenOn(proxyServer);
+    try {
+      const masterUrl = buildProxiedStreamUrl(
+        `http://127.0.0.1:${proxyPort}`,
+        `http://127.0.0.1:${upstreamPort}/master.m3u8`,
+        'https://provider.example/embed/1'
+      );
+      const masterRes = await fetch(masterUrl);
+      assert.equal(masterRes.status, 200);
+      const masterText = await masterRes.text();
+      const variantLine = masterText.split('\n').find((l) => l.includes('/hls-proxy/'));
+      assert.ok(variantLine, 'master should contain proxied variant');
+      const variantRes = await fetch(variantLine);
+      assert.equal(variantRes.status, 200, 'variant requires threaded cookie');
+      const variantText = await variantRes.text();
+      const segLine = variantText.split('\n').find((l) => l.includes('/hls-proxy/'));
+      assert.ok(segLine, 'variant should contain proxied segment');
+      const segRes = await fetch(segLine);
+      assert.equal(segRes.status, 200);
+      assert.equal(await segRes.text(), 'SEG');
     } finally {
       proxyServer.close();
       upstream.close();
