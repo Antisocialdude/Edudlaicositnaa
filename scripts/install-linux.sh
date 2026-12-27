@@ -128,9 +128,29 @@ else
 fi
 
 # --- Dependencies + production build -------------------------------------------
+install_rolldown_binding() {
+  # Work around npm's optional-dependencies bug (npm/cli#4828): the
+  # platform-native Rolldown binding that Vite 8 needs is sometimes
+  # skipped during install. Install it explicitly (best effort).
+  [ -f node_modules/rolldown/package.json ] || return 0
+  local arch=""
+  case "$(uname -m)" in
+    x86_64|amd64) arch="x64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) return 0 ;;
+  esac
+  local ver=""
+  ver="$(node -p "try{require('./node_modules/rolldown/package.json').version}catch(e){''}" 2>/dev/null || true)"
+  local pkg="@rolldown/binding-linux-${arch}-gnu"
+  [ -n "$ver" ] && pkg="${pkg}@${ver}"
+  info "Ensuring native binding $pkg ..."
+  npm install --no-save --legacy-peer-deps "$pkg" || true
+}
+
 cd "$INSTALL_DIR"
 info "Installing dependencies (first run can take a minute)..."
 npm install --legacy-peer-deps --no-audit --no-fund || die "npm install failed. See errors above."
+install_rolldown_binding
 info "Building web UI..."
 if ! npm run build; then
   # Rolldown (Vite 8) native binding missing = classic npm optional-deps bug,
@@ -138,6 +158,7 @@ if ! npm run build; then
   warn "Build failed - likely a broken/interrupted npm install (missing native binding). Cleaning node_modules + lockfile and retrying once..."
   rm -rf node_modules package-lock.json
   if npm install --legacy-peer-deps --no-audit --no-fund; then
+    install_rolldown_binding
     npm run build || warn "UI build still failing - continuing anyway (addon API + streams still work; only the pretty web page is missing)."
   else
     warn "Reinstall failed - continuing anyway (addon API + streams still work; only the pretty web page is missing)."

@@ -186,11 +186,29 @@ PROXY_SECRET=$(New-RandomHex64)
 }
 
 # --- Dependencies + production build ------------------------------------------
+function Install-RolldownBinding {
+    # Work around npm's optional-dependencies bug (npm/cli#4828): the
+    # platform-native Rolldown binding that Vite 8 needs is sometimes
+    # skipped during install. Install it explicitly (best effort).
+    $pkgJson = Join-Path $InstallDir 'node_modules\rolldown\package.json'
+    if (-not (Test-Path $pkgJson)) { return }
+    $archMap = @{ 'AMD64' = 'x64'; 'ARM64' = 'arm64' }
+    $arch = $archMap[$env:PROCESSOR_ARCHITECTURE]
+    if (-not $arch) { return }
+    $ver = $null
+    try { $ver = (Get-Content $pkgJson -Raw | ConvertFrom-Json).version } catch {}
+    $bindingPkg = "@rolldown/binding-win32-$arch-msvc"
+    if ($ver) { $bindingPkg = "$bindingPkg@$ver" }
+    Write-Host "[*] Ensuring native binding $bindingPkg ..." -ForegroundColor Cyan
+    & npm install --no-save --legacy-peer-deps $bindingPkg
+}
+
 Push-Location $InstallDir
 try {
     Write-Host '[*] Installing dependencies (first run can take a minute)...' -ForegroundColor Cyan
     & npm install --legacy-peer-deps --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { Write-Host '[!] npm install failed. See errors above.' -ForegroundColor Red; return }
+    Install-RolldownBinding
 
     Write-Host '[*] Building web UI...' -ForegroundColor Cyan
     & npm run build
@@ -203,6 +221,7 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Write-Host '[!] Reinstall failed - continuing anyway (addon API + streams still work; only the pretty web page is missing).' -ForegroundColor Yellow
         } else {
+            Install-RolldownBinding
             & npm run build
             if ($LASTEXITCODE -ne 0) {
                 Write-Host '[!] UI build still failing - continuing anyway (addon API + streams still work; only the pretty web page is missing).' -ForegroundColor Yellow

@@ -3,7 +3,6 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import {
   ALLOWED_CHECK_DOMAINS,
   type AnimeAudio,
@@ -1157,6 +1156,10 @@ export class ErrorOverlay extends HTMLElement {}
 `);
     });
 
+    // Loaded lazily (dev only): importing 'vite' pulls in Rolldown's native
+    // binding, which must never be required to run the production API server.
+    // Home installs run headless (NODE_ENV=production) — the UI is optional.
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
