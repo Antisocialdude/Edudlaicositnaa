@@ -347,8 +347,8 @@ async function resolveInAppStreams(
     const extracted = await extractDirectStreamUrl(embedUrl, { ...ctx, notes });
     if (extracted) {
       const entries = await expandSource(extracted, 5);
-      for (const alt of (extracted.alternates || []).slice(0, 3)) {
-        entries.push(...(await expandSource(alt, 1)));
+      for (const alt of (extracted.alternates || []).slice(0, 16)) {
+        entries.push(...(await expandSource(alt, 5)));
       }
       return entries.length ? entries : null;
     }
@@ -409,6 +409,10 @@ interface AddonStreamItem {
     /** Why in-app extraction failed (browser-fallback streams, preview/diagnostics). */
     extractNotes?: string[];
   };
+}
+
+function bingeSlug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'auto';
 }
 
 async function resolveAddonStreams(
@@ -705,7 +709,11 @@ async function resolveAddonStreams(
               ...(entry.subtitles?.length ? { subtitles: entry.subtitles } : {}),
               behaviorHints: {
                 notWebReady: false,
-                bingeGroup: `gurubox-anime-${cand.track}`,
+                bingeGroup: `gurubox-anime-${cand.track}${
+                  entry.serverLabel || entry.qualityLabel
+                    ? `-${bingeSlug(entry.serverLabel || 'auto')}-${bingeSlug(entry.qualityLabel || 'auto')}`
+                    : ''
+                }`,
               },
             };
             if (includeMeta) item.meta = buildMeta(entry);
@@ -837,13 +845,19 @@ async function resolveAddonStreams(
             .filter(Boolean)
             .join(' · ');
           const item: AddonStreamItem = {
-            name: `${srv.name}${entry.serverLabel ? ` · ${entry.serverLabel}` : ''}\n${entry.qualityLabel || qualityLabel}`,
+            name: entry.serverLabel
+              ? `${srv.name} - ${entry.serverLabel} - ${entry.qualityLabel || qualityLabel}`
+              : `${srv.name}\n${entry.qualityLabel || qualityLabel}`,
             title: `${srv.name} · ${srv.domain} · Priority #${cand.rank}\n${qualityChoicesLine} · ${cand.usedIdType.toUpperCase()} ${cand.usedIdValue}${suffix ? ` · ${suffix}` : ''} · ▶ plays in-app`,
             url: entry.url,
             ...(entry.subtitles?.length ? { subtitles: entry.subtitles } : {}),
             behaviorHints: {
               notWebReady: false,
-              bingeGroup: `gurubox-${srv.id}`,
+              bingeGroup: `gurubox-${srv.id}${
+                entry.serverLabel || entry.qualityLabel
+                  ? `-${bingeSlug(entry.serverLabel || 'auto')}-${bingeSlug(entry.qualityLabel || 'auto')}`
+                  : ''
+              }`,
             },
           };
           if (includeMeta) item.meta = buildMeta(entry);

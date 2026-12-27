@@ -127,7 +127,12 @@ failures as `[hls-proxy] upstream <status> for <host/path>` in the server
 log. BingeAPI's XOR-obfuscated `master.txt` masters are decoded (with
 `.txt` <-> `.m3u8` retries and identity transfer encoding) before
 splitting, so its qualities appear as separate single-quality entries
-instead of one encrypted master.
+instead of one encrypted master. BingeAPI's 14 internal servers
+(Sirius, Markab, Yildun, Aldebaran, Vega, Canopus, Regulus, Wezen,
+Mira, Nashira, Fomalhaut, Tarazed, Ogma, Botein) are resolved
+individually via the documented `servers=` embed option and listed
+as separate entries named e.g. `BingeAPI - Sirius - 4K`,
+`BingeAPI - Markab - 720p`, for every quality that server has.
 
 ## In-app extraction status (please read)
 

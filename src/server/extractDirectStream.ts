@@ -41,6 +41,8 @@ export interface ExtractedAlternateStream {
 export interface ExtractedDirectStream {
   url: string;
   headers: Record<string, string>;
+  /** Sub-server label for the primary source (e.g. BingeAPI server name). */
+  label?: string;
   /**
    * VidSrc-family token-generator endpoint: the HLS proxy stamps the JWT
    * it returns as `?token=` on upstream requests (see hlsProxy.ts).
@@ -1343,6 +1345,123 @@ async function extractVidSrcDataApi(
   return null;
 }
 
+/* ------------------------------------------------------------------ */
+/* BingeAPI internal servers (Sirius, Markab, ...)                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * BingeAPI's 14 internal servers, in the player's default order (public
+ * docs table: number -> name). Each server has its own library/qualities,
+ * and the documented `servers=<num>` embed option makes the player try
+ * that server first. Resolving every pin below (deduped by source URL)
+ * lets the addon list each server as its own stream set - e.g.
+ * "BingeAPI - Sirius - 4K", "BingeAPI - Sirius - 1080p", "BingeAPI -
+ * Markab - 720p" - instead of one anonymous master.
+ */
+export const BINGEAPI_SERVERS = [
+  { num: 80, name: 'Sirius' },
+  { num: 85, name: 'Markab' },
+  { num: 87, name: 'Yildun' },
+  { num: 81, name: 'Aldebaran' },
+  { num: 86, name: 'Vega' },
+  { num: 96, name: 'Canopus' },
+  { num: 95, name: 'Regulus' },
+  { num: 84, name: 'Wezen' },
+  { num: 93, name: 'Mira' },
+  { num: 88, name: 'Nashira' },
+  { num: 82, name: 'Fomalhaut' },
+  { num: 94, name: 'Tarazed' },
+  { num: 91, name: 'Ogma' },
+  { num: 92, name: 'Botein' },
+] as const;
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+async function extractBingeApiServers(
+  embedUrl: string,
+  ctx: ExtractContext
+): Promise<ExtractedDirectStream | null> {
+  const pinnedUrl = (num: number): string => {
+    try {
+      const u = new URL(embedUrl);
+      u.searchParams.set('servers', String(num));
+      return u.toString();
+    } catch {
+      return embedUrl;
+    }
+  };
+  const results = await mapConcurrent(BINGEAPI_SERVERS, 4, async (srv) => {
+    try {
+      const r = await extractGeneric(pinnedUrl(srv.num), { ...ctx, notes: [] });
+      return { srv, r };
+    } catch {
+      return { srv, r: null };
+    }
+  });
+  const seen = new Set<string>();
+  const collected: Array<{ label: string; source: ExtractedDirectStream }> = [];
+  const add = (src: ExtractedDirectStream, label: string): boolean => {
+    if (seen.has(src.url)) return false;
+    seen.add(src.url);
+    collected.push({ label, source: src });
+    return true;
+  };
+  for (const { srv, r } of results) {
+    if (!r) {
+      note(ctx.notes, `bingeapi ${srv.name}: no source`);
+      continue;
+    }
+    const fresh = add(r, srv.name);
+    note(
+      ctx.notes,
+      `bingeapi ${srv.name}: ${fresh ? 'ok' : 'duplicate of an earlier server'}`
+    );
+    for (const alt of r.alternates || []) {
+      add(alt, alt.label || srv.name);
+    }
+  }
+  if (collected.length === 0) {
+    // Pinning may not be honoured by a mirror; fall back to plain extraction.
+    try {
+      return await extractGeneric(embedUrl, ctx);
+    } catch {
+      return null;
+    }
+  }
+  const [first, ...rest] = collected;
+  return {
+    ...first.source,
+    label: first.label,
+    ...(rest.length
+      ? {
+          alternates: rest.map((c) => ({
+            url: c.source.url,
+            headers: c.source.headers,
+            genTokenUrl: c.source.genTokenUrl,
+            subtitles: c.source.subtitles,
+            label: c.label,
+          })),
+        }
+      : {}),
+  };
+}
+
 export async function extractViaProvider(
   embedUrl: string,
   ctx: ExtractContext
@@ -1357,6 +1476,13 @@ export async function extractViaProvider(
       host.endsWith('.anipm.pk')
     ) {
       return await extractAniPmSettlar(embedUrl, ctx);
+    }
+    if (
+      ctx.serverId === 'guru1_bingeapi' ||
+      host === 'bingeapi.st' ||
+      host.endsWith('.bingeapi.st')
+    ) {
+      return await extractBingeApiServers(embedUrl, ctx);
     }
     if (ctx.serverId === 'guru4_vidfast' || host === 'vidfast.vc' || host.endsWith('.vidfast.vc')) {
       return await extractVidFast(embedUrl, ctx);
@@ -1416,6 +1542,9 @@ export function extractApiLeads(corpus: string, baseUrl: string): string[] {
   return [...leads];
 }
 
+const bundleTextCache = new Map<string, { text: string; expiresAt: number }>();
+const BUNDLE_CACHE_TTL_MS = 10 * 60_000;
+
 async function followApiLeads(
   pageText: string,
   pageUrl: string,
@@ -1429,8 +1558,19 @@ async function followApiLeads(
   // 1. Fetch same-page script bundles and search them (media URL or API lead).
   const bundles: string[] = [];
   for (const src of findScriptSrcs(pageText, pageUrl)) {
+    const cachedBundle = bundleTextCache.get(src);
+    if (cachedBundle && cachedBundle.expiresAt > Date.now()) {
+      bundles.push(cachedBundle.text);
+      continue;
+    }
     const fetched = await fetchTextUpTo(src, headersFor(pageUrl), 6000, 1_000_000, notes);
-    if (fetched) bundles.push(fetched.text);
+    if (fetched) {
+      bundles.push(fetched.text);
+      bundleTextCache.set(src, {
+        text: fetched.text,
+        expiresAt: Date.now() + BUNDLE_CACHE_TTL_MS,
+      });
+    }
   }
   const corpus = [pageText, ...bundles].join('\n');
   const fromScripts = findMediaUrlsInHtml(corpus, pageUrl);
@@ -1502,7 +1642,13 @@ async function extractUncached(
   // VidSrc data-API) — these resolve sources that are not in the page HTML.
   const viaProvider = await extractViaProvider(embedUrl, ctx);
   if (viaProvider) return viaProvider;
+  return extractGeneric(embedUrl, ctx);
+}
 
+async function extractGeneric(
+  embedUrl: string,
+  ctx: ExtractContext
+): Promise<ExtractedDirectStream | null> {
   const page = await fetchPageText(embedUrl, undefined, 6000, ctx.notes);
   if (!page) {
     note(ctx.notes, 'generic: embed page fetch failed');

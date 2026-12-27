@@ -865,3 +865,48 @@ describe('generic follower: distinct-host sub-servers become alternates', () => 
     }
   });
 });
+
+describe('BingeAPI internal servers', () => {
+  it('parseHlsVariants labels 2160p as 4K', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160',
+      '4k/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080',
+      '1080/index.m3u8',
+      '',
+    ].join('\n');
+    const variants = parseHlsVariants(master, 'https://cdn.example.com/hls/master.m3u8', {});
+    assert.deepEqual(variants.map((v) => v.label), ['4K', '1080p']);
+  });
+
+  it('resolves each pinned server separately and dedupes fallbacks', async () => {
+    const srcByServer: Record<string, string> = {
+      '80': 'https://sirius.example.com/hls/master.m3u8',
+      '85': 'https://markab.example.com/hls/master.m3u8',
+    };
+    const page = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://fixture.local');
+      const servers = url.searchParams.get('servers') || '';
+      // Unknown/other pins fall back to the Sirius source (duplicate).
+      const src = srcByServer[servers] || 'https://sirius.example.com/hls/master.m3u8';
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<script>var s="${src}";</script>`);
+    });
+    const port = await listenOn(page);
+    try {
+      const result = await extractDirectStreamUrl(
+        `http://127.0.0.1:${port}/embed/movie/tt1?color=e5a93c`,
+        { serverId: 'guru1_bingeapi', kind: 'movie' }
+      );
+      assert.ok(result, 'bingeapi servers result expected');
+      assert.equal(result.label, 'Sirius');
+      assert.equal(result.url, 'https://sirius.example.com/hls/master.m3u8');
+      const altLabels = (result.alternates || []).map((a) => a.label);
+      assert.deepEqual(altLabels, ['Markab']);
+      assert.equal(result.alternates?.[0].url, 'https://markab.example.com/hls/master.m3u8');
+    } finally {
+      page.close();
+    }
+  });
+});

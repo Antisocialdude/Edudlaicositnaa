@@ -501,7 +501,9 @@ export function parseHlsVariants(
       continue;
     }
     const label = height
-      ? `${height}p`
+      ? height >= 2160
+        ? '4K'
+        : `${height}p`
       : bandwidth
         ? `${Math.round(bandwidth / 1000)}k`
         : 'Auto';
