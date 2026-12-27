@@ -24,7 +24,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const isProd = process.env.NODE_ENV === 'production';
+const isProd = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
 
 function getBaseUrl(req: Request): string {
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
@@ -263,7 +263,12 @@ async function resolveAddonStreams(
     } | null;
   };
 }> {
-  const cleanId = decodeURIComponent(rawId.replace(/\.json$/i, ''));
+  let cleanId = rawId.replace(/\.json$/i, '');
+  try {
+    cleanId = decodeURIComponent(cleanId);
+  } catch {
+    // keep raw string if percent-encoding is malformed
+  }
   let kind: MediaKind = 'movie';
   let imdbId = '';
   let tmdbId = '';
@@ -620,18 +625,27 @@ async function startServer(): Promise<void> {
     setAddonCors(res);
     res.status(204).end();
   });
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
   app.get('/stream/:type/:id', async (req: Request, res: Response) => {
     setAddonCors(res);
-    const encoded = encodeAddonConfig(DEFAULT_ADDON_CONFIG);
-    const result = await resolveAddonStreams(
-      DEFAULT_ADDON_CONFIG,
-      encoded,
-      getBaseUrl(req),
-      req.params.type,
-      req.params.id,
-      false
-    );
-    res.json({ streams: result.streams });
+    try {
+      const encoded = encodeAddonConfig(DEFAULT_ADDON_CONFIG);
+      const result = await resolveAddonStreams(
+        DEFAULT_ADDON_CONFIG,
+        encoded,
+        getBaseUrl(req),
+        req.params.type,
+        req.params.id,
+        false
+      );
+      res.json({ streams: result.streams });
+    } catch (err) {
+      console.error('[stream] error:', err);
+      res.status(500).json({ streams: [] });
+    }
   });
 
   // Configured stream route: /:config/stream/:type/:id.json
@@ -641,28 +655,37 @@ async function startServer(): Promise<void> {
   });
   app.get('/:config/stream/:type/:id', async (req: Request, res: Response) => {
     setAddonCors(res);
-    const rawConfig = req.params.config;
-    const cfg = decodeAddonConfig(rawConfig);
-    const result = await resolveAddonStreams(
-      cfg,
-      rawConfig,
-      getBaseUrl(req),
-      req.params.type,
-      req.params.id,
-      false
-    );
-    res.json({ streams: result.streams });
+    try {
+      const rawConfig = req.params.config;
+      const cfg = decodeAddonConfig(rawConfig);
+      const result = await resolveAddonStreams(
+        cfg,
+        rawConfig,
+        getBaseUrl(req),
+        req.params.type,
+        req.params.id,
+        false
+      );
+      res.json({ streams: result.streams });
+    } catch (err) {
+      console.error('[config stream] error:', err);
+      res.status(500).json({ streams: [] });
+    }
   });
 
   // Rich preview endpoint used by the configurator UI to display exact addon stream cards
   app.get('/api/addon/preview-streams', async (req: Request, res: Response) => {
-    const rawConfig = String(req.query.config || '');
-    const type = String(req.query.type || 'movie');
-    const id = String(req.query.id || 'tt0816692');
-    const cfg = decodeAddonConfig(rawConfig);
-    const encoded = rawConfig || encodeAddonConfig(cfg);
-    const result = await resolveAddonStreams(cfg, encoded, getBaseUrl(req), type, id, true);
-    res.json(result);
+    try {
+      const rawConfig = String(req.query.config || '');
+      const type = String(req.query.type || 'movie');
+      const id = String(req.query.id || 'tt0816692');
+      const cfg = decodeAddonConfig(rawConfig);
+      const encoded = rawConfig || encodeAddonConfig(cfg);
+      const result = await resolveAddonStreams(cfg, encoded, getBaseUrl(req), type, id, true);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Preview lookup failed' });
+    }
   });
 
   // =========================================================================
